@@ -1,0 +1,9 @@
+{
+  "lines": [
+    "Good morning everyone.",
+    "We might consider Kubernetes someday, but no decision has been made.",
+    "If the build fails, we could ask Maya for help.",
+    "Is the release ready?"
+  ],
+  "description": "Independent negative control: no confirmed decision, assignment, ownership transfer or deadline revision."
+}

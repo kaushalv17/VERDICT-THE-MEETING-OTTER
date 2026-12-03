@@ -1,0 +1,11 @@
+﻿{
+  "source": "Manually supplied intended content; not an ASR result",
+  "lines": [
+    "We decided to use PostgreSQL instead of MongoDB for our primary database.",
+    "Rahul will complete the authentication API by Friday.",
+    "Divyansh will initially handle database testing, but we are transferring that responsibility to Aman.",
+    "We should consider using Kubernetes in the future, but no final decision has been made.",
+    "Frontend deployment is still pending and has no assigned owner or deadline.",
+    "Our next meeting will review the authentication API and database integration."
+  ]
+}
