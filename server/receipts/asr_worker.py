@@ -21,7 +21,7 @@ class ASRWorker:
             if not acquired:
                 raise RuntimeError('Another speech engine is already active')
             engine = factory(model_dir)
-            self.outbox.put({'type': 'asr.status', 'state': 'ready'})
+            self.outbox.put({'type': 'asr.status', 'state': 'ready', 'engine': 'zipformer'})
             while not self.stopping.is_set() or not self.inbox.empty():
                 try:
                     item = self.inbox.get(timeout=.1)

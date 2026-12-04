@@ -1,6 +1,7 @@
 param([string]$LanAddress)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath (Join-Path $projectRoot '.venv311\Scripts\python.exe') -PathType Leaf)) { throw 'Project Python is missing. See README.md for setup; no installation is automatic.' }
 $bindAddress = '127.0.0.1'
 if ($LanAddress) {
     $ip = [System.Net.IPAddress]::None
@@ -14,4 +15,5 @@ if ($LanAddress) {
     Write-Host "Read-only sharing is listening on $bindAddress. Links and content are unencrypted on this local network."
 }
 $env:PYTHONPATH = Join-Path $projectRoot 'server'
+Write-Host "Starting read-only sharing on ${bindAddress}:8765 (Ctrl+C to stop). If the port is in use, resolve the listener conflict."
 & (Join-Path $projectRoot '.venv311\Scripts\python.exe') -m uvicorn receipts.sharing:app --host $bindAddress --port 8765 --no-access-log

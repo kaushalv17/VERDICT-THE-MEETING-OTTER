@@ -12,7 +12,7 @@ from .audio import Frame
 from .domain import SCHEMA as DOMAIN_SCHEMA
 from .sharing import SCHEMA as SHARING_SCHEMA
 from .summaries import SCHEMA as SUMMARY_SCHEMA
-from . import jobs, telemetry
+from . import jobs, telemetry, companion_core
 
 _UNSPECIFIED = object()
 
@@ -34,8 +34,22 @@ class FrameStore:
                 pcm BLOB NOT NULL,
                 PRIMARY KEY(session_id, channel, sequence)
             );
+            CREATE INDEX IF NOT EXISTS frames_by_time ON frames(session_id,capture_ms DESC);
             CREATE TABLE IF NOT EXISTS transcript_coverage (
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id), state TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS speech_selection (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id), requested_engine TEXT NOT NULL,
+                actual_engine TEXT, cpu_fallback_enabled INTEGER NOT NULL, failures_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS speech_languages (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id), selected TEXT NOT NULL,
+                detected_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS meeting_highlights (
+                id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+                capture_ms INTEGER NOT NULL CHECK(capture_ms >= 0),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS notes_jobs (
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id), state TEXT NOT NULL,
@@ -55,6 +69,8 @@ class FrameStore:
                 channel INTEGER NOT NULL, t_start_ms INTEGER NOT NULL,
                 t_end_ms INTEGER NOT NULL, text TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS live_lines_by_session ON lines(session_id,id);
+            CREATE INDEX IF NOT EXISTS live_lines_by_time ON lines(session_id,t_start_ms DESC,id DESC);
             CREATE TABLE IF NOT EXISTS transcript_versions (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -115,6 +131,12 @@ class FrameStore:
                 self.db.execute("ALTER TABLE summary_revisions ADD COLUMN source_reviews_json TEXT NOT NULL DEFAULT '{}'")
         jobs.install(self.db)
         self.db.executescript(telemetry.SCHEMA)
+        self.db.executescript(companion_core.SCHEMA)
+        companion_columns={row[1] for row in self.db.execute('PRAGMA table_info(meeting_participation)')}
+        if 'last_heartbeat' not in companion_columns:
+            with self.db: self.db.execute('ALTER TABLE meeting_participation ADD COLUMN last_heartbeat REAL')
+        if 'external_ref' not in companion_columns:
+            with self.db: self.db.execute('ALTER TABLE meeting_participation ADD COLUMN external_ref TEXT')
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(sessions)')}
         with self.db:
             if 'created_at' not in columns:
@@ -212,6 +234,19 @@ class FrameStore:
     def contains(self, session: str, frame: Frame) -> bool:
         return self.db.execute('SELECT 1 FROM frames WHERE session_id=? AND channel=? AND sequence=?',
                                (session, frame.channel, frame.sequence)).fetchone() is not None
+
+    def journal_coverage(self, session):
+        """Describe received frames only; unsent and unacknowledged audio is unknown."""
+        channels={}
+        for channel,sequence,start,length in self.db.execute('SELECT channel,sequence,capture_ms,length(pcm) FROM frames WHERE session_id=? ORDER BY channel,sequence',(session,)):
+            info=channels.setdefault(channel,{'channel':channel,'frames':0,'last_sequence':None,'start_ms':start,'end_ms':0,'gap_count':0,'gaps':[],'overlap':False})
+            end=start+length//32
+            if info['frames'] and start>info['end_ms']+2:
+                info['gap_count']+=1
+                if len(info['gaps'])<100: info['gaps'].append({'start_ms':info['end_ms'],'end_ms':start})
+            if info['frames'] and start<info['end_ms']-2: info['overlap']=True
+            info['frames']+=1;info['last_sequence']=sequence;info['end_ms']=max(info['end_ms'],end)
+        return list(channels.values())
 
     def stop(self, session: str) -> None:
         with self.db:

@@ -9,6 +9,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from receipts.evidence import LineRevision
 from receipts import ollama_notes
 
+
+@pytest.mark.asyncio
+async def test_versioned_reopening_pass_keeps_evidence_and_does_not_promote_proposals(monkeypatch):
+    async def legacy(lines, *, client, diagnostics, coverage=False): return []
+    monkeypatch.setattr(ollama_notes,'extract',legacy)
+    text='We should reopen the inventory audit.'
+    lines=[LineRevision('l1',1,text,0,1000)]
+    calls=[]
+    async def handler(request):
+        body=json.loads(request.content); calls.append(body)
+        return httpx.Response(200,json={'response':json.dumps({'events':[{'source_ids':['S1'],'task_reference':'inventory audit','interpretation':'reopened','text':'Reopen inventory audit'}]}),'done_reason':'stop'})
+    diagnostics=[]
+    async with httpx.AsyncClient(base_url='http://local',transport=httpx.MockTransport(handler)) as client:
+        claims=await ollama_notes.extract_v2(lines,client=client,diagnostics=diagnostics)
+    assert len(calls)==1 and calls[0]['format']==ollama_notes.ReopeningEvents.model_json_schema()
+    assert claims[0]['kind']=='proposal' and claims[0]['event_type']=='reopening_reopened'
+    assert claims[0]['citations'][0].quote==text and claims[0]['human_review_status']=='unreviewed'
+    assert diagnostics[0]['contract']=='reopening-2'
+
+
+@pytest.mark.parametrize('quote,interpretation,expected',[
+    ('Reopen the customer support investigation.','reopened','reopening'),
+    ('We propose reopening the support investigation.','proposed','proposal'),
+    ('We rejected reopening the support investigation.','rejected','proposal'),
+    ('If needed, reopen the support investigation.','reopened','proposal'),
+    ('Reopen the support investigation as a new task.','new_task','proposal'),
+])
+def test_reopening_classifications_remain_evidence_backed_suggestions(quote,interpretation,expected):
+    sentences=ollama_notes.sentence_context([LineRevision('L',1,quote,0,1000)])
+    event=ollama_notes.ReopeningEvent(source_ids=['S1'],task_reference='support investigation',interpretation=interpretation,text='Reopen support investigation')
+    claim,reason=ollama_notes.reopening_candidate(event,sentences)
+    assert reason is None and claim['kind']==expected and claim['human_review_status']=='unreviewed'
+    assert claim['citations'][0].quote==quote
+
 @pytest.mark.asyncio
 async def test_typed_events_and_adjacent_source_offsets(monkeypatch):
     monkeypatch.setattr(ollama_notes.psutil, 'virtual_memory', lambda: SimpleNamespace(available=2 * 1024**3))
@@ -35,19 +69,25 @@ async def test_truncated_output_fails_after_retry(monkeypatch):
         with pytest.raises(RuntimeError,match='failed after retry'):
             await ollama_notes.extract([LineRevision('L1',1,'hello',0,100)],client=client)
 
-def test_windows_overlap_and_cover_saved_meeting():
-    for name in ('saved_meeting_asr.json','saved_meeting_intended.json'):
-        fixture=json.loads((Path(__file__).parent/'fixtures'/name).read_text(encoding='utf-8-sig'))
-        lines=[LineRevision(str(i),1,text,i,i+1) for i,text in enumerate(fixture['lines'])]
-        windows=ollama_notes.assemble_windows(lines,limit=200)
-        assert {l.line_id for w in windows for l in w}=={l.line_id for l in lines}
-        assert all(a[-1]==b[0] for a,b in zip(windows,windows[1:]))
+def test_windows_overlap_and_cover_synthetic_conversation():
+    fixture=json.loads((Path(__file__).parent/'fixtures'/'synthetic_split_sentence.json').read_text(encoding='utf-8-sig'))
+    lines=[LineRevision(str(i),1,text,i,i+1) for i,text in enumerate(fixture['lines']*5)]
+    windows=ollama_notes.assemble_windows(lines,limit=200)
+    assert {l.line_id for w in windows for l in w}=={l.line_id for l in lines}
+    assert all(a[-1]==b[0] for a,b in zip(windows,windows[1:]))
 
 def test_greeting_and_unknown_assignment_are_not_assigned():
     lines=[LineRevision('L1',1,'Good morning everyone.',0,100)]
     sentences=ollama_notes.sentence_context(lines)
     event=ollama_notes.Assignment(task='Good morning everyone',owner=None,deadline=None,assignment_status='assigned',personal_acceptance='unknown',source_ids=['S1'])
     assert ollama_notes._candidate(event,sentences,'assignments')[0] is None
+
+
+def test_reconciliation_keeps_distinct_event_types_from_same_source():
+    citation={'line_id':'L1','start_char':0,'end_char':3,'quote':'one'}
+    event={'kind':'action','event_type':'request','text':'Review audit','citations':[citation]}
+    other={**event,'event_type':'assignment'}
+    assert len(ollama_notes.reconcile([event,event,other]))==2
 
 @pytest.mark.asyncio
 async def test_memory_guard_blocks_requests(monkeypatch):
@@ -88,12 +128,21 @@ def test_affirmative_decision_recovery_does_not_promote_hypotheticals():
 
 
 def test_actual_fixture_reconstructs_split_sentence_with_exact_sources():
-    fixture = json.loads((Path(__file__).parent/'fixtures'/'verdict_3_actual.json').read_text(encoding='utf-8'))
+    path=Path(__file__).resolve().parents[2]/'private-evaluation'/'verdict_3_actual.json'
+    if not path.exists(): pytest.skip('Private retained transcript fixture not provided')
+    fixture = json.loads(path.read_text(encoding='utf-8'))
     lines = [LineRevision(str(i), 1, text, i, i+1) for i, text in enumerate(fixture['lines'])]
     sentence = next(s for s in ollama_notes.sentence_context(lines) if 'Instant of' in s['text'])
     assert sentence['text'].startswith('We have decided to use PostgreSQL')
     assert len(sentence['spans']) == 2
     assert all(line.text[start:end] for line, start, end in sentence['spans'])
+
+
+def test_synthetic_fixture_reconstructs_split_sentence():
+    fixture=json.loads((Path(__file__).parent/'fixtures'/'synthetic_split_sentence.json').read_text(encoding='utf-8-sig'))
+    lines=[LineRevision(str(i),1,text,i,i+1) for i,text in enumerate(fixture['lines'])]
+    sentence=next(s for s in ollama_notes.sentence_context(lines) if 'appointment calendar' in s['text'])
+    assert sentence['text'].startswith('The team agreed to use') and len(sentence['spans'])==2
 
 
 @pytest.mark.asyncio
@@ -211,3 +260,80 @@ def test_history_and_transfer_recovery_keep_hypotheticals_unpromoted():
     assert route('I suggest transferring the task to Sam.','proposal')['event_type']=='ownership_proposal'
     assert route('Sam will now handle usability testing.','assignment')['event_type']=='ownership_confirmation'
     assert route('If Sam will now handle usability testing, we need a plan.','assignment')['event_type']=='assignment'
+
+@pytest.mark.asyncio
+async def test_coverage_recovery_checks_unrepresented_sources_with_context(monkeypatch):
+    monkeypatch.setattr(ollama_notes, 'notes_admission', lambda: None)
+    lines = [LineRevision('a',1,'We decided to use the local venue.',0,1000),
+             LineRevision('b',1,'We rejected the proposal to cancel the session.',1000,2000)]
+    responses = [
+        {'events':[{'source_ids':['S1'],'kind':'decision','text':'Use the local venue','status':'accepted'}]},
+        {'events':[{'source_ids':['S2'],'kind':'rejection','text':'Reject cancellation of the session'}]},
+    ]
+    requests=[]; diagnostics=[]
+    async def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200,json={'response':json.dumps(responses.pop(0)),'done_reason':'stop'})
+    async with httpx.AsyncClient(base_url='http://local',transport=httpx.MockTransport(handler)) as client:
+        claims=await ollama_notes.extract(lines,client=client,diagnostics=diagnostics,coverage=True)
+    assert [x['event_type'] for x in claims] == ['decision','rejection']
+    assert len(requests)==2
+    assert 'S1' in requests[1]['prompt'] and 'S2' in requests[1]['prompt']
+    assert any(d.get('pass')=='coverage_recovery' and d['target_ids']==['S2'] for d in diagnostics)
+
+@pytest.mark.asyncio
+async def test_coverage_empty_response_does_not_invent_event(monkeypatch):
+    monkeypatch.setattr(ollama_notes, 'notes_admission', lambda: None)
+    lines=[LineRevision('a',1,'If approved, we might reject the plan.',0,1000)]
+    calls=[]
+    async def handler(request):
+        calls.append(1)
+        return httpx.Response(200,json={'response':'{"events":[]}','done_reason':'stop'})
+    async with httpx.AsyncClient(base_url='http://local',transport=httpx.MockTransport(handler)) as client:
+        claims=await ollama_notes.extract(lines,client=client,diagnostics=[],coverage=True)
+    assert claims == [] and len(calls)==2
+
+@pytest.mark.asyncio
+async def test_unsupported_deadline_does_not_discard_supported_assignment(monkeypatch):
+    monkeypatch.setattr(ollama_notes, 'notes_admission', lambda: None)
+    lines=[LineRevision('a',1,'Mira will prepare the display.',0,1000)]
+    async def handler(request):
+        return httpx.Response(200,json={'response':json.dumps({'events':[{'source_ids':['S1'],'kind':'assignment','text':'Prepare the display','owner':'Mira','deadline':'tomorrow'}]}),'done_reason':'stop'})
+    diagnostics=[]
+    async with httpx.AsyncClient(base_url='http://local',transport=httpx.MockTransport(handler)) as client:
+        claims=await ollama_notes.extract(lines,client=client,diagnostics=diagnostics,coverage=True)
+    assert len(claims)==1 and claims[0]['owner']=='Mira' and claims[0]['deadline'] is None
+    assert any(d.get('outcome')=='cleared_unsupported_fields' and d['fields']==['deadline'] for d in diagnostics)
+
+@pytest.mark.asyncio
+async def test_recovery_checks_partially_represented_compound_sentence(monkeypatch):
+    monkeypatch.setattr(ollama_notes,'notes_admission',lambda:None)
+    quote='Neha will finish testing by Monday, and Arjun will prepare the deployment checklist by Wednesday.'
+    responses=[{'events':[{'kind':'assignment','text':'Finish testing work','owner':'Neha','deadline':'Monday','source_ids':['S1']}]},
+               {'events':[{'kind':'assignment','text':'Prepare deployment checklist','owner':'Arjun','deadline':'Wednesday','source_ids':['S1']}]}]
+    calls=[];diagnostics=[]
+    async def handler(request):
+        calls.append(json.loads(request.content));return httpx.Response(200,json={'response':json.dumps(responses.pop(0)),'done_reason':'stop'})
+    async with httpx.AsyncClient(base_url='http://local',transport=httpx.MockTransport(handler)) as client:
+        claims=await ollama_notes.extract([LineRevision('L',1,quote,0,1000)],client=client,diagnostics=diagnostics,coverage=True)
+    assert len(calls)==2 and {(c['owner'],c['deadline']) for c in claims}=={('Neha','Monday'),('Arjun','Wednesday')}
+    assert all(c['citations'][0].quote==quote for c in claims)
+    assert any(d.get('pass')=='coverage_recovery' and d['target_ids']==['S1'] for d in diagnostics)
+
+
+def test_deadline_field_rejects_unrelated_meeting_or_other_owner_clause():
+    def conflict(text,owner,value):
+        return ollama_notes._deadline_conflict(ollama_notes.RoutedEvent(kind='assignment',text='Prepare the report',owner=owner,deadline=value,source_ids=['S1']),text)
+    assert conflict('Mina will prepare the report and the meeting is on Tuesday.','Mina','Tuesday')
+    assert conflict('Mina will prepare the report and Ravi will test the release by Friday.','Mina','Friday')
+    assert conflict('Mina will prepare the report; it takes 3 days.','Mina','3 days')
+    assert conflict('Mina will prepare the report by next Tuesday.','Mina','next Tuesday') is None
+
+
+def test_compound_decision_does_not_reclassify_assignment():
+    text='We decided to use the new process and Nila will prepare the launch checklist.'
+    source=ollama_notes.sentence_context([LineRevision('L',1,text,0,100)])
+    event=ollama_notes.RoutedEvent(kind='assignment',text='Prepare launch checklist',owner='Nila',source_ids=['S1'])
+    claim,reason=ollama_notes.routed_candidate(event,source)
+    assert reason is None and claim['event_type']=='assignment'
+    assert ollama_notes.verify_candidate(claim)[0]!='unsupported'

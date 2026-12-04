@@ -275,14 +275,18 @@ def audit(store, session):
                 elif group['kind']=='decision' and group['status']=='proposed':
                     issues.append({'type':'unresolved_proposal','task':group['text'],'event_id':group['events'][0]['id'],'proposal_id':group['id']})
         for event in events:
-            if event.get('human_review_status')=='approved' and event.get('kind')=='open_item':
-                issues.append({'type':'open_question','task':event.get('text',''),'event_id':event['id']})
+            review=event.get('human_review_status','unreviewed')
+            if event.get('kind')=='open_item' and review in ('approved','unreviewed'):
+                issues.append({'type':'open_question' if review=='approved' else 'unreviewed_open_issue',
+                               'task':event.get('text',''),'event_id':event['id']})
+            elif event.get('kind')=='proposal' and review=='unreviewed':
+                issues.append({'type':'unreviewed_proposal','task':event.get('text',''),'event_id':event['id']})
     # An empty extraction has not established completeness.
     count=store.db.execute('SELECT COUNT(*) FROM canonical_events WHERE session_id=? AND version_id=? AND active=1',(session,selected[0] if selected else '')).fetchone()[0]
     if not count: return {'state':'analysis_incomplete','issues':issues}
     operational=[c for c in store.canonical_events(session,selected[0]) if c.get('kind') not in ('context',)] if selected else []
     if not operational: return {'state':'analysis_incomplete','issues':issues}
-    return {'state':'review_required' if any(i['type']=='unreviewed_candidate' for i in issues) else 'issues_detected' if issues else 'no_detected_issues', 'issues':issues}
+    return {'state':'review_required' if any(i['type'] in ('unreviewed_candidate','unreviewed_open_issue','unreviewed_proposal') for i in issues) else 'issues_detected' if issues else 'no_detected_issues', 'issues':issues}
 
 
 def link_revision(store, session, event_id, entity_id, expected_revision, value, reason):

@@ -38,7 +38,7 @@ async def main():
             async with client:
                 direct,metadata=await intelligence.run(lines,version,client=client,diagnostics=[],mode='recorded_response_replay')
             client=await replay()
-            with patch.object(app,'DATA',Path(folder)), patch.object(app,'recording_active',False), patch.object(app,'active_worker',None), patch.object(app.httpx,'AsyncClient',lambda **kw:client), patch.object(app,'require_admin',lambda request:None):
+            with patch.object(app,'DATA',Path(folder)), patch.object(app,'recording_active',False), patch.object(app,'active_worker',None), patch.object(app,'extract',ollama_notes.extract), patch.object(app.httpx,'AsyncClient',lambda **kw:client), patch.object(app,'require_admin',lambda request:None):
                 await app.process_notes(session)
                 store=FrameStore(Path(folder)/'receipts.db')
                 job=store.db.execute('SELECT state,error FROM notes_jobs WHERE session_id=?',(session,)).fetchone()
@@ -54,7 +54,7 @@ async def main():
             benchmark=state(reconciliation.propose(direct,version)); production=state(detail['notes']['proposals'])
             assert direct==persisted and benchmark==production
             assert metadata['input_fingerprint']==meta['input_fingerprint']
-            expected=json.loads((ROOT/'server/tests/fixtures/verdict_3_expected.json').read_text(encoding='utf-8'))
+            expected=json.loads((ROOT/'private-evaluation/verdict_3_expected.json').read_text(encoding='utf-8'))
             metrics=score(direct,reconciliation.propose(direct,version),expected,lines)
             print(json.dumps({'source_run_id':run,'model':meta['model'],'input_revision':version,'input_fingerprint':meta['input_fingerprint'],'mode':'retained production response replay, no inference','production_persistence_api_benchmark_equal':True,'benchmark_metrics':metrics,'entities':production,'summary':detail['summary']['text'] if detail['summary'] else None},ensure_ascii=True,indent=2))
 

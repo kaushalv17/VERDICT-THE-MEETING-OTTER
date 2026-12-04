@@ -26,7 +26,8 @@ def search(store, query):
                 WHERE m.archived=0 AND c.active=1 AND json_extract(e.state_json,'$.review_state')='approved'
                 AND NOT EXISTS (SELECT 1 FROM domain_revisions r JOIN canonical_events src ON src.id=r.event_id
                   LEFT JOIN transcript_selection selected ON selected.session_id=src.session_id
-                  WHERE r.entity_id=e.id AND (src.active=0 OR src.version_id IS NOT selected.version_id))""")
+                  LEFT JOIN sessions source_meeting ON source_meeting.id=src.session_id
+                  WHERE r.entity_id=e.id AND (src.active=0 OR src.version_id IS NOT selected.version_id OR source_meeting.archived!=0))""")
             match=' AND '.join('"'+term.replace('"','""')+'"' for term in terms)
             rows=store.db.execute("""SELECT w.kind,w.session_id,w.source_id,w.timestamp_ms,
                 snippet(workspace_search,4,'[',']',' … ',18),s.title

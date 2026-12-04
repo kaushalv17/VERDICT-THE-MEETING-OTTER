@@ -26,6 +26,13 @@ def test_anonymous_speakers_uncertain_overlap_and_separate_channels():
     assert result[3]['speaker']=='Manually corrected'
 
 
+def test_repeated_overlapping_turns_do_not_double_count_speaker_coverage():
+    line={'channel':0,'start_ms':0,'end_ms':1000,'text':'speech'}
+    turns=[{'channel':0,'start_ms':0,'end_ms':400,'speaker':0},
+           {'channel':0,'start_ms':0,'end_ms':400,'speaker':0}]
+    assert annotate([line],turns)[0]['speaker'] is None
+
+
 def test_provider_processes_each_recorded_channel_with_mocked_inference(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from receipts import speaker_diarization,refine_worker
@@ -50,3 +57,17 @@ def test_provider_processes_each_recorded_channel_with_mocked_inference(tmp_path
     turns=speaker_diarization.run(db,session,tmp_path)
     assert calls==[1600,1600]
     assert [t['channel'] for t in turns]==[0,1]
+
+
+def test_label_transfer_split_merge_and_ambiguous_alignment():
+    from receipts.speaker_diarization import transfer_labels
+    old=[{'channel':0,'start_ms':0,'end_ms':1000,'speaker':'A'}, {'channel':0,'start_ms':1000,'end_ms':2000,'speaker':'B'}]
+    split=[{'channel':0,'start_ms':0,'end_ms':500,'text':'one'},{'channel':0,'start_ms':500,'end_ms':1000,'text':'two'},{'channel':0,'start_ms':1000,'end_ms':2000,'text':'three'}]
+    result,issues=transfer_labels(old,split)
+    assert not issues and [x['speaker'] for x in result]==['A','A','B']
+    merged,issues=transfer_labels(old,[{'channel':0,'start_ms':0,'end_ms':2000,'text':'mixed'}])
+    assert issues and not merged[0].get('speaker')
+    shifted,issues=transfer_labels(old,[{'channel':1,'start_ms':0,'end_ms':1000,'text':'other channel'}])
+    assert issues and not shifted[0].get('speaker')
+    overlapping,issues=transfer_labels([{'channel':0,'start_ms':0,'end_ms':1000,'speaker':'A'},{'channel':0,'start_ms':500,'end_ms':1000,'speaker':'B'}],[{'channel':0,'start_ms':0,'end_ms':1000,'text':'overlap'}])
+    assert issues and not overlapping[0].get('speaker')

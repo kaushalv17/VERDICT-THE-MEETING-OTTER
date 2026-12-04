@@ -236,6 +236,25 @@ async def test_restart_marks_pipeline_interrupted(tmp_path,monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_restart_releases_orphaned_attempt_without_mutating_audio(tmp_path,monkeypatch):
+    import receipts.app as app
+    from receipts.audio import Frame
+    from receipts import jobs
+    monkeypatch.setattr(app,'DATA',tmp_path)
+    store=FrameStore(tmp_path/'receipts.db');session=store.start('Interrupted',True)
+    store.append(session,Frame(0,0,0,b'\x01\x00'*16))
+    with store.db:
+        store.db.execute("INSERT INTO processing_attempts(session_id,stage,state) VALUES (?,'refinement','processing')",(session,))
+    store.close()
+    await app.recover_interrupted_jobs()
+    store=FrameStore(tmp_path/'receipts.db')
+    assert store.db.execute('SELECT state FROM processing_attempts WHERE session_id=?',(session,)).fetchone()[0]=='failed'
+    assert store.db.execute('SELECT pcm FROM frames WHERE session_id=?',(session,)).fetchone()[0]==b'\x01\x00'*16
+    assert store.db.execute('SELECT state FROM sessions WHERE id=?',(session,)).fetchone()[0]=='recording'
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_intelligence_does_not_commit_after_selected_revision_changes(tmp_path,monkeypatch):
     import receipts.app as app
     monkeypatch.setattr(app,'DATA',tmp_path);monkeypatch.setattr(app,'recording_active',False);monkeypatch.setattr(app,'active_worker',None)
@@ -256,5 +275,128 @@ async def test_intelligence_does_not_commit_after_selected_revision_changes(tmp_
     store=FrameStore(tmp_path/'receipts.db')
     assert store.db.execute('SELECT COUNT(*) FROM canonical_events').fetchone()[0]==0
     state,error=store.db.execute('SELECT state,error FROM notes_jobs WHERE session_id=?',(session,)).fetchone()
-    assert state=='unavailable' and 'changed' in error
+    assert state=='stale' and 'changed' in error
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('coverage,expected', [('finished','review_required'),('incomplete','blocked')])
+async def test_pipeline_uses_complete_live_transcript_if_refinement_fails(tmp_path,monkeypatch,coverage,expected):
+    import receipts.app as app
+    from receipts.audio import Frame
+    from receipts import jobs
+    monkeypatch.setattr(app,'DATA',tmp_path);monkeypatch.setattr(app,'ROOT',tmp_path)
+    monkeypatch.setattr(app,'recording_active',False);monkeypatch.setattr(app,'active_worker',None)
+    store=FrameStore(tmp_path/'receipts.db');session=store.start('synthetic',True)
+    store.append(session,Frame(0,0,0,b'\x00\x00'*1600));store.add_line(session,{'channel':0,'t_start_ms':0,'t_end_ms':100,'text':'Example speech.'});store.stop(session)
+    with store.db:
+        store.db.execute('INSERT INTO transcript_coverage VALUES (?,?)',(session,coverage))
+        jobs.queue_pipeline(store.db,session,False)
+    store.close();calls=[]
+    async def refine(session_id,**kwargs):
+        s=FrameStore(tmp_path/'receipts.db')
+        with s.db:s.db.execute("INSERT OR REPLACE INTO refinement_jobs VALUES (?,'failed','Refinement unavailable')",(session_id,))
+        s.close()
+    async def notes(session_id):
+        calls.append('notes');s=FrameStore(tmp_path/'receipts.db')
+        with s.db:s.db.execute("INSERT OR REPLACE INTO notes_jobs VALUES (?,'ready','[]',NULL)",(session_id,))
+        s.close()
+    monkeypatch.setattr(app,'process_refinement',refine);monkeypatch.setattr(app,'process_notes',notes)
+    await app.process_after_stop(session,None)
+    store=FrameStore(tmp_path/'receipts.db');pipeline=jobs.pipeline(store.db,session)
+    assert pipeline['state']==expected
+    assert calls==(['notes'] if coverage=='finished' else [])
+    assert any(step['stage']=='refinement' and step['state']==('skipped' if coverage=='finished' else 'blocked') for step in pipeline['steps'])
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_refinement_does_not_replace_selected_speaker_labels(tmp_path,monkeypatch):
+    import receipts.app as app
+    monkeypatch.setattr(app,'DATA',tmp_path);monkeypatch.setattr(app,'ROOT',tmp_path);monkeypatch.setattr(app,'recording_active',False);monkeypatch.setattr(app,'active_worker',None)
+    store=FrameStore(tmp_path/'receipts.db');sid=store.start('fixture',True);store.stop(sid)
+    version=store.create_version(sid,'manual',[{'channel':0,'start_ms':0,'end_ms':1000,'text':'Hello','speaker':'Confirmed person'}]);store.close()
+    model=tmp_path/'models'/'faster-whisper-small';model.mkdir(parents=True)
+    for name in ('model.bin','config.json','tokenizer.json'): (model/name).touch()
+    class Process:
+        returncode=0
+        async def communicate(self): return json.dumps([{'channel':0,'start_ms':2000,'end_ms':3000,'text':'Different timing'}]).encode(),b''
+    async def mocked(*args,**kwargs): return Process()
+    monkeypatch.setattr(app.asyncio,'create_subprocess_exec',mocked)
+    await app.process_refinement(sid)
+    store=FrameStore(tmp_path/'receipts.db')
+    assert store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(sid,)).fetchone()[0]==version
+    state,error=store.db.execute('SELECT state,error FROM refinement_jobs WHERE session_id=?',(sid,)).fetchone()
+    assert state=='failed' and 'speaker labels' in error.lower()
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_intelligence_completion_does_not_overwrite_newer_revision_state(tmp_path,monkeypatch):
+    import receipts.app as app
+    monkeypatch.setattr(app,'DATA',tmp_path);monkeypatch.setattr(app,'recording_active',False);monkeypatch.setattr(app,'active_worker',None)
+    store=FrameStore(tmp_path/'receipts.db');sid=store.start('fixture',True);store.stop(sid)
+    store.create_version(sid,'manual',[{'channel':0,'start_ms':0,'end_ms':1000,'text':'Original words.'}])
+    with store.db: store.db.execute("INSERT INTO transcript_coverage VALUES (?, 'finished')",(sid,))
+    store.close()
+    async def change_during_run(*args,**kwargs):
+        other=FrameStore(tmp_path/'receipts.db')
+        other.create_version(sid,'manual',[{'channel':0,'start_ms':0,'end_ms':1000,'text':'Corrected words.'}]);other.close()
+        return [],{'run_id':'old-result'}
+    class Client:
+        def __init__(self,**kwargs): pass
+        async def post(self,*args,**kwargs): pass
+        async def aclose(self): pass
+    monkeypatch.setattr(app.intelligence,'run',change_during_run);monkeypatch.setattr(app.httpx,'AsyncClient',Client)
+    await app.process_notes(sid)
+    store=FrameStore(tmp_path/'receipts.db')
+    assert store.db.execute('SELECT state FROM notes_jobs WHERE session_id=?',(sid,)).fetchone()[0]=='stale'
+    assert store.db.execute('SELECT COUNT(*) FROM intelligence_runs WHERE id=?',('old-result',)).fetchone()[0]==0
+    store.close()
+
+
+def test_refinement_uses_selected_language_without_model_inference(tmp_path,monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from receipts import refine_worker
+    from receipts.audio import Frame
+    store=FrameStore(tmp_path/'test.db');sid=store.start('fixture',True)
+    store.append(sid,Frame(0,0,0,b'\0\0'*1600));store.stop(sid)
+    with store.db: store.db.execute("INSERT INTO speech_languages(session_id,selected) VALUES (?,?)",(sid,'auto'))
+    store.close();model=tmp_path/'model';model.mkdir()
+    for name in ('model.bin','config.json','tokenizer.json'): (model/name).touch()
+    monkeypatch.setenv('VERDICT_WHISPER_DEVICE','cpu');monkeypatch.setattr(refine_worker,'admit',lambda _:None)
+    calls=[]
+    class Engine:
+        def __init__(self,*args,**kwargs): pass
+        def transcribe(self,*args,**kwargs):
+            calls.append(kwargs)
+            return [SimpleNamespace(start=0,end=.1,text='test')],SimpleNamespace(language='hi',language_probability=.8)
+    monkeypatch.setitem(sys.modules,'faster_whisper',SimpleNamespace(WhisperModel=Engine))
+    lines=refine_worker.run(tmp_path/'test.db',sid,model)
+    assert lines[0]['text']=='test' and calls[0]['language'] is None
+    store=FrameStore(tmp_path/'test.db')
+    data=json.loads(store.db.execute('SELECT detected_json FROM speech_languages WHERE session_id=?',(sid,)).fetchone()[0])
+    assert data['0']['language']=='hi' and data['0']['source']=='refinement'
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_refinement_transfers_unambiguous_labels_to_new_revision(tmp_path,monkeypatch):
+    import receipts.app as app
+    monkeypatch.setattr(app,'DATA',tmp_path);monkeypatch.setattr(app,'ROOT',tmp_path);monkeypatch.setattr(app,'recording_active',False);monkeypatch.setattr(app,'active_worker',None)
+    store=FrameStore(tmp_path/'receipts.db');sid=store.start('fixture',True);store.stop(sid)
+    original=store.create_version(sid,'manual',[{'channel':0,'start_ms':0,'end_ms':1000,'text':'Original','speaker':'Reviewed A'}]);store.close()
+    model=tmp_path/'models'/'faster-whisper-small';model.mkdir(parents=True)
+    for name in ('model.bin','config.json','tokenizer.json'): (model/name).touch()
+    class Process:
+        returncode=0
+        async def communicate(self): return json.dumps([{'channel':0,'start_ms':0,'end_ms':500,'text':'First'},{'channel':0,'start_ms':500,'end_ms':1000,'text':'Second'}]).encode(),b''
+    async def mocked(*args,**kwargs): return Process()
+    monkeypatch.setattr(app.asyncio,'create_subprocess_exec',mocked)
+    await app.process_refinement(sid)
+    store=FrameStore(tmp_path/'receipts.db');selected=store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(sid,)).fetchone()[0]
+    assert selected!=original
+    assert [row[0] for row in store.db.execute('SELECT speaker FROM revision_lines WHERE version_id=? ORDER BY t_start_ms',(selected,))]==['Reviewed A','Reviewed A']
+    assert store.db.execute('SELECT speaker FROM revision_lines WHERE version_id=?',(original,)).fetchone()[0]=='Reviewed A'
     store.close()

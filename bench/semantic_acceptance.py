@@ -1,4 +1,4 @@
-﻿"""Run real Ollama fixture acceptance. Output and diagnostics contain meeting text."""
+"""Run real Ollama fixture acceptance. Output and diagnostics contain meeting text."""
 import asyncio
 import argparse
 import os
@@ -117,7 +117,7 @@ async def main(argv=None):
     parser.add_argument('--fixture', choices=('saved_meeting_asr.json','saved_meeting_intended.json','semantic_negative_controls.json','verdict_3_actual.json'), action='append')
     parser.add_argument('--output', type=Path, default=ROOT/'data'/'semantic_acceptance.json')
     args = parser.parse_args(argv)
-    names = args.fixture or ['saved_meeting_asr.json','saved_meeting_intended.json','semantic_negative_controls.json']
+    names = args.fixture or ['semantic_negative_controls.json']
     report = {'run_id': str(uuid.uuid4()), 'started_at': datetime.now(timezone.utc).isoformat(),
               'model': {'name':MODEL, 'temperature':0, 'num_ctx':4096, 'keep_alive':'5m'},
               'fixtures': {name:{'status':'incomplete'} for name in names}}
@@ -128,14 +128,14 @@ async def main(argv=None):
             entry.update({'status':'incomplete', 'resources': {'before_loading': await snapshot(client)}, 'diagnostics': [], 'accepted_candidates': [], 'rejected_candidates': []})
             persist(args.output, report)
             try:
-                fixture=json.loads((ROOT/'server/tests/fixtures'/name).read_text(encoding='utf-8-sig'))
+                fixture=json.loads(((ROOT/'server/tests/fixtures'/name) if name == 'semantic_negative_controls.json' else (ROOT/'private-evaluation'/name)).read_text(encoding='utf-8-sig'))
                 lines=[LineRevision(f'L{i}',1,text,i*1000,(i+1)*1000) for i,text in enumerate(fixture['lines'])]
                 entry['resources'].setdefault('during_extraction', []).append(await snapshot(client))
                 claims,entry['pipeline_metadata']=await intelligence.run(lines,'fixture',client=client,diagnostics=entry['diagnostics'])
                 entry['accepted_candidates'] = claims
                 entry['rejected_candidates'] = [d for d in entry['diagnostics'] if d.get('candidate') and (d.get('reason') or d.get('outcome') == 'unsupported')]
                 if name == 'verdict_3_actual.json':
-                    expected=json.loads((ROOT/'server/tests/fixtures/verdict_3_expected.json').read_text(encoding='utf-8-sig'))
+                    expected=json.loads((ROOT/'private-evaluation/verdict_3_expected.json').read_text(encoding='utf-8-sig'))
                     for index, claim in enumerate(claims): claim['id']=f'fixture-{index}'
                     entry['proposals']=propose(claims,'fixture')
                     entry['metrics']=score_verdict3(claims,entry['proposals'],expected,lines)

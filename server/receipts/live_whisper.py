@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 class WhisperStreaming:
-    def __init__(self, model_dir, vocabulary=None, update_seconds=None):
+    def __init__(self, model_dir, vocabulary=None, update_seconds=None, language='en'):
         from .refine_worker import configure_cuda, admit
         import numpy as np
         self.np = np
@@ -22,6 +22,8 @@ class WhisperStreaming:
         self.vocabulary = (vocabulary if vocabulary is not None else os.environ.get('VERDICT_ASR_VOCABULARY', ''))[:1000]
         self.update_seconds = max(0.5, min(8.0, float(update_seconds or os.environ.get('VERDICT_WHISPER_UPDATE_SECONDS', '2'))))
         self.stable_prefix = True
+        self.language = language
+        self.detected_languages = {}
 
     def _decode(self, channel, final, rollover=False):
         state = self.buffers[channel]
@@ -29,9 +31,11 @@ class WhisperStreaming:
             return []
         audio = self.np.frombuffer(bytes(state['pcm']), dtype='<i2').astype(self.np.float32) / 32768.0
         decode_started=time.monotonic()
-        segments, info = self.engine.transcribe(audio, language='en', beam_size=3, vad_filter=True,
+        segments, info = self.engine.transcribe(audio, language=None if getattr(self,'language','en')=='auto' else getattr(self,'language','en'), beam_size=3, vad_filter=True,
                                              word_timestamps=True, condition_on_previous_text=False,
                                              initial_prompt=self.vocabulary or None)
+        if getattr(self,'language','en')=='auto' and getattr(info,'language',None):
+            self.detected_languages[channel]={'language':info.language,'probability':getattr(info,'language_probability',None)}
         words = []
         for segment in segments:
             for word in segment.words or []:
@@ -39,13 +43,21 @@ class WhisperStreaming:
                 end = state['start'] + int(word.end * 1000)
                 words.append((start, end, word.word))
         decode_ms=(time.monotonic()-decode_started)*1000
-        if rollover and not words and getattr(info,'duration_after_vad',None)==0:
-            # VAD detected no speech: retain a small overlap without classifying silence as a gap.
-            trim=max(0,len(state['pcm'])-3*32000); trim-=trim%2
-            del state['pcm'][:trim]; state['start']+=trim//32
-            state['committed']=max(state['committed'],state['start'])
-            state['decoded']=len(state['pcm'])/32000; state['hypothesis']=[]; state['last']=''
-            return []
+        if not words and getattr(info,'duration_after_vad',None)==0:
+            # Retract a stale partial when VAD explicitly reports silence. Do not
+            # persist it as a final transcript or classify the silence as a gap.
+            events = ([{'type':'transcript.partial','channel':channel,'text':'',
+                        't_start_ms':state['start'],'t_end_ms':state['end']}]
+                      if state['last'] else [])
+            state['last']=''; state['hypothesis']=[]
+            if final:
+                self.buffers.pop(channel)
+            elif rollover:
+                trim=max(0,len(state['pcm'])-3*32000); trim-=trim%2
+                del state['pcm'][:trim]; state['start']+=trim//32
+                state['committed']=max(state['committed'],state['start'])
+                state['decoded']=len(state['pcm'])/32000
+            return events
         # Commit only words safely before the trailing context. The overlap gives the
         # next decode acoustic context while the committed timestamp prevents repeats.
         cutoff = state['end'] if final else state['end'] - 2000
@@ -106,10 +118,14 @@ class WhisperStreaming:
 
     def accept(self, channel, pcm, capture_ms=0):
         state = self.buffers.setdefault(channel, {'pcm':bytearray(), 'start':capture_ms, 'end':capture_ms, 'last':'', 'decoded':0, 'committed':capture_ms})
-        # A gap or out-of-order frame starts a new window; timestamps never imply continuous audio across it.
+        # Millisecond rounding permits a 1 ms discrepancy. Do not concatenate
+        # discontinuous capture into a window with misleading word timestamps.
         events = []
-        if state['pcm'] and abs(capture_ms - state['end']) > 200:
+        if state['pcm'] and capture_ms < state['end'] - 2:
+            return [{'type':'asr.status','state':'degraded','reason':'Overlapping or out-of-order audio was excluded from live transcription. Saved audio remains available for refinement.'}]
+        if state['pcm'] and capture_ms > state['end'] + 2:
             events.extend(self._decode(channel, True))
+            events.append({'type':'asr.status','state':'degraded','reason':'Capture discontinuity; live transcript coverage may be incomplete. Audio remains saved.'})
             state = self.buffers.setdefault(channel, {'pcm':bytearray(), 'start':capture_ms, 'end':capture_ms, 'last':'', 'decoded':0, 'committed':capture_ms})
         state['pcm'].extend(pcm)
         state['end'] = capture_ms + len(pcm) // 32
@@ -128,9 +144,15 @@ class WhisperStreaming:
         return events
 
 
-def _run(inbox, outbox, model_dir, vocabulary, update_seconds):
+def _run(inbox, outbox, model_dir, vocabulary, update_seconds, language):
     try:
-        engine = WhisperStreaming(model_dir, vocabulary, update_seconds)
+        engine = WhisperStreaming(model_dir, vocabulary, update_seconds, language)
+        reported = {}
+        def report_languages():
+            for channel, item in engine.detected_languages.items():
+                if reported.get(channel) != item:
+                    outbox.put({'type':'asr.language','channel':channel,**item})
+                    reported[channel]=dict(item)
         outbox.put({'type':'asr.status', 'state':'ready', 'engine':'whisper-cuda'})
         while True:
             item = inbox.get()
@@ -141,7 +163,9 @@ def _run(inbox, outbox, model_dir, vocabulary, update_seconds):
             for event in engine.accept(frame.channel, frame.pcm, frame.capture_ms):
                 event.setdefault('_telemetry',{})['worker_queue_ms']=queue_ms
                 outbox.put(event)
+            report_languages()
         for event in engine.flush(): outbox.put(event)
+        report_languages()
     except Exception as exc:
         outbox.put({'type':'asr.status', 'state':'unavailable', 'reason':str(exc)[:300]})
     finally:
@@ -149,11 +173,11 @@ def _run(inbox, outbox, model_dir, vocabulary, update_seconds):
 
 
 class WhisperProcessWorker:
-    def __init__(self, model_dir, vocabulary=None, update_seconds=None):
+    def __init__(self, model_dir, vocabulary=None, update_seconds=None, language='en'):
         ctx = mp.get_context('spawn')
         self.inbox = ctx.Queue(maxsize=300)
         self.outbox = ctx.Queue()
-        self.thread = ctx.Process(target=_run, args=(self.inbox, self.outbox, str(model_dir), vocabulary, update_seconds), daemon=True)
+        self.thread = ctx.Process(target=_run, args=(self.inbox, self.outbox, str(model_dir), vocabulary, update_seconds, language), daemon=True)
         self.thread.start()
 
     def push(self, frame):
@@ -170,3 +194,10 @@ class WhisperProcessWorker:
             return True
         except queue.Full:
             return False
+
+    def close(self):
+        if self.thread.is_alive():
+            raise RuntimeError('Cannot close queues while speech worker is alive.')
+        for channel in (self.inbox,self.outbox):
+            channel.cancel_join_thread()
+            channel.close()

@@ -1,4 +1,4 @@
-﻿"""Optional integration regression over the retained local production response."""
+"""Optional integration regression over the retained local production response."""
 import json
 import sqlite3
 import subprocess
@@ -9,6 +9,8 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 def test_retained_production_replay_matches_api_and_benchmark():
+    if not (ROOT/'private-evaluation/verdict_3_expected.json').exists():
+        pytest.skip('Private retained adjudication fixture not provided')
     db=ROOT/'data/receipts.db'
     if not db.exists(): pytest.skip('Retained production diagnostics are unavailable')
     connection=sqlite3.connect(f'file:{db.as_posix()}?mode=ro',uri=True)

@@ -45,3 +45,10 @@ def test_empty_extraction_does_not_manufacture_summary(tmp_path):
         assert summaries.generate(store,meeting,version,[]) is None
     assert summaries.current(store,meeting,version) is None
     store.close()
+
+
+def test_summary_separates_conversation_decision_from_human_review():
+    claims=[{'id':'p','kind':'decision','event_type':'decision','status':'proposed','text':'Consider a rollout','citations':[{'quote':'We could consider a rollout.'}]}]
+    text,ids=summaries.render('v',claims)
+    assert 'proposed in conversation' in text and 'human review pending' in text
+    assert 'confirmed in conversation' not in text and ids==['p']

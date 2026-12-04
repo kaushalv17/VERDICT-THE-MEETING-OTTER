@@ -1,17 +1,22 @@
 """Local recording gateway. Speech recognition is explicitly unavailable until configured."""
 import json
+import hashlib
+import hmac
+import ipaddress
 import asyncio
 import os
 import queue
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlsplit
 import secrets
 import time
 import sys
 from dataclasses import asdict
 import httpx
+import psutil
 from .evidence import LineRevision
-from .ollama_notes import MODEL, extract, assemble_windows, reconcile, closure_audit, notes_admission
+from .ollama_notes import MODEL, extract_v2 as extract, assemble_windows, reconcile, closure_audit, notes_admission
 from . import intelligence
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -20,7 +25,8 @@ from starlette.websockets import WebSocketState
 
 from .audio import Frame
 from .store import FrameStore
-from . import domain, sharing, search, summaries, speaker_diarization, jobs, history, telemetry, answering, reconciliation
+from . import domain, sharing, search, summaries, speaker_diarization, jobs, history, telemetry, answering, reconciliation, speech_selection, companion_core
+from .meeting_bot.providers import validate_target
 from pydantic import BaseModel, Field
 from .asr_worker import ASRWorker
 from .live_whisper import WhisperProcessWorker
@@ -47,9 +53,13 @@ async def recover_interrupted_jobs():
     store = FrameStore(DATA / 'receipts.db')
     try:
         with store.db:
+            store.db.execute('UPDATE meeting_participation SET companion_enabled=0 WHERE companion_enabled=1')
             store.db.execute("UPDATE notes_jobs SET state='unavailable', error='Processing interrupted by service restart; retry.' WHERE state IN ('queued','processing')")
             store.db.execute("UPDATE refinement_jobs SET state='failed', error='Processing interrupted by service restart; retry.' WHERE state IN ('queued','processing')")
             store.db.execute("UPDATE diarization_jobs SET state='failed', error='Processing interrupted by service restart; retry.' WHERE state IN ('queued','processing')")
+            # Older/crashed databases can retain an active attempt without a
+            # corresponding job row. Release it for explicit revision-aware retry.
+            store.db.execute("UPDATE processing_attempts SET state='failed',error='Processing interrupted by service restart; retry.',updated_at=CURRENT_TIMESTAMP WHERE state IN ('queued','processing')")
             store.db.execute("""INSERT INTO processing_pipeline_steps(pipeline_id,stage,state,detail)
                 SELECT id,stage,'failed','Service restarted; explicit retry is required.' FROM processing_pipelines WHERE state IN ('queued','running')""")
             store.db.execute("""UPDATE processing_pipelines SET state='failed',error='Service restarted; explicit retry is required.',
@@ -75,8 +85,12 @@ async def security(request: Request, call_next):
 @app.get('/api/bootstrap')
 async def bootstrap():
     directory=ROOT/'models'/'speaker-diarization'
-    return {'token': TOKEN, 'transcription': 'pending', 'reason': 'Speech recognition is checked when recording starts.',
-            'speaker_models_available':all((directory/name).is_file() for name in (speaker_diarization.SEGMENTATION,speaker_diarization.EMBEDDING))}
+    response = JSONResponse({'token': TOKEN, 'transcription': 'pending', 'reason': 'Speech recognition is checked when recording starts.',
+            'speaker_models_available':all((directory/name).is_file() for name in (speaker_diarization.SEGMENTATION,speaker_diarization.EMBEDDING))})
+    # Native media requests cannot attach the admin header. This cookie is accepted
+    # only by the read-only audio endpoint and only for same-origin browser fetches.
+    response.set_cookie('verdict_audio', TOKEN, httponly=True, samesite='strict', path='/api/sessions/')
+    return response
 
 
 @app.get('/')
@@ -111,6 +125,113 @@ def require_admin(request: Request):
 
 def session_state(session_id, state):
     return 'interrupted' if state == 'recording' and session_id != active_session else state
+
+
+class MeetingTarget(BaseModel):
+    url: str = Field(min_length=1,max_length=2048)
+
+class CompanionAccess(BaseModel):
+    enabled: bool
+    notice_confirmed: bool = False
+
+class CompanionInvitation(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    scope: str = 'from_entry'
+    minutes: int = Field(default=60,ge=1,le=240)
+
+class CompanionCheck(BaseModel):
+    origin: str = Field(min_length=1,max_length=200)
+
+@app.post('/api/meeting-target')
+async def meeting_target(body: MeetingTarget, request: Request):
+    require_admin(request)
+    try: return validate_target(body.url)
+    except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+
+@app.post('/api/companion/check')
+async def check_companion(body: CompanionCheck, request: Request):
+    require_admin(request)
+    try:
+        parsed=urlsplit(body.origin)
+        if parsed.scheme not in ('http','https') or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment or parsed.port!=8766: raise ValueError()
+        host='127.0.0.1' if parsed.hostname=='localhost' else parsed.hostname
+        address=ipaddress.ip_address(host)
+        assigned={item.address for entries in psutil.net_if_addrs().values() for item in entries}
+        if address.version!=4 or not (address.is_private or address.is_loopback) or str(address) not in assigned: raise ValueError()
+    except (ValueError,TypeError): raise HTTPException(422,'Use an assigned local IPv4 companion address on port 8766.')
+    try:
+        async with httpx.AsyncClient(timeout=2,trust_env=False,follow_redirects=False) as client:
+            response=await client.get(body.origin.rstrip('/')+'/companion/health')
+            if response.status_code!=200 or response.json()!={'service':'verdict-companion'}: raise ValueError()
+    except (httpx.HTTPError,ValueError): raise HTTPException(503,'Companion service unavailable or TLS verification failed.')
+    return {'available':True,'origin':body.origin.rstrip('/')}
+
+@app.post('/api/sessions/{session_id}/companion/access')
+async def set_companion_access(session_id: str, body: CompanionAccess, request: Request):
+    require_admin(request)
+    if session_id!=active_session: raise HTTPException(409,'Meeting is not actively recording')
+    if body.enabled and not body.notice_confirmed: raise HTTPException(422,'Confirm authorization and participant notice before enabling companion access')
+    store=FrameStore(DATA/'receipts.db')
+    try:
+        with store.db:
+            changed=store.db.execute('UPDATE meeting_participation SET companion_enabled=?,notice_confirmed=CASE WHEN ? THEN 1 ELSE notice_confirmed END,last_heartbeat=? WHERE session_id=?',(int(body.enabled),int(body.enabled),time.time(),session_id))
+            if not changed.rowcount: raise HTTPException(409,'Meeting participation metadata is unavailable')
+            if not body.enabled:
+                store.db.execute('UPDATE companion_invitations SET revoked=1 WHERE session_id=?',(session_id,))
+                store.db.execute('UPDATE companion_participants SET revoked=1 WHERE session_id=?',(session_id,))
+        return {'enabled':body.enabled}
+    finally: store.close()
+
+@app.post('/api/sessions/{session_id}/companion/invitations')
+async def create_companion_invite(session_id: str, body: CompanionInvitation, request: Request):
+    require_admin(request)
+    if session_id!=active_session: raise HTTPException(409,'Meeting is not actively recording')
+    db=companion_core.connect(DATA/'receipts.db')
+    try:
+        try: token=companion_core.issue(db,session_id,body.name,body.scope,body.minutes)
+        except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+        return {'token':token,'invitation_id':companion_core.digest(token),'scope':body.scope,'minutes':body.minutes}
+    finally: db.close()
+
+@app.get('/api/sessions/{session_id}/companion/invitations')
+async def list_companion_invitations(session_id: str, request: Request):
+    require_admin(request)
+    db=companion_core.connect(DATA/'receipts.db')
+    try:
+        rows=db.execute('SELECT token_hash AS id,intended_name,scope,expires,redeemed,revoked FROM companion_invitations WHERE session_id=? ORDER BY rowid DESC LIMIT 32',(session_id,)).fetchall()
+        return {'invitations':[dict(row) for row in rows]}
+    finally: db.close()
+
+@app.post('/api/sessions/{session_id}/companion/invitations/{invitation_id}/revoke')
+async def revoke_companion_invitation(session_id: str, invitation_id: str, request: Request):
+    require_admin(request)
+    db=companion_core.connect(DATA/'receipts.db')
+    try:
+        with db:
+            changed=db.execute('UPDATE companion_invitations SET revoked=1 WHERE token_hash=? AND session_id=?',(invitation_id,session_id))
+        if not changed.rowcount: raise HTTPException(404)
+        return {'revoked':True}
+    finally: db.close()
+
+@app.get('/api/sessions/{session_id}/companion/participants')
+async def companion_participants(session_id: str, request: Request):
+    require_admin(request)
+    db=companion_core.connect(DATA/'receipts.db')
+    try:
+        rows=db.execute('SELECT p.id,p.display_name,p.scope,p.entered_at,p.expires FROM companion_participants p JOIN companion_invitations i ON i.token_hash=p.invitation_hash WHERE p.session_id=? AND p.revoked=0 AND i.revoked=0 AND p.expires>? ORDER BY p.entered_at',(session_id,time.time())).fetchall()
+        return {'participants':[dict(row) for row in rows]}
+    finally: db.close()
+
+@app.post('/api/sessions/{session_id}/companion/participants/{participant_id}/revoke')
+async def revoke_companion_participant(session_id: str, participant_id: str, request: Request):
+    require_admin(request)
+    db=companion_core.connect(DATA/'receipts.db')
+    try:
+        with db:
+            changed=db.execute('UPDATE companion_participants SET revoked=1 WHERE id=? AND session_id=?',(participant_id,session_id))
+        if not changed.rowcount: raise HTTPException(404)
+        return {'revoked':True}
+    finally: db.close()
 
 
 class ReviewRequest(BaseModel):
@@ -326,11 +447,13 @@ async def search_workspace(request: Request, q: str = ''):
 
 
 @app.get('/api/lab')
-async def engineering_lab(request: Request):
+async def engineering_lab(request: Request, session_id: str | None = None):
     require_admin(request)
     store=FrameStore(DATA/'receipts.db')
     try:
-        counts=store.db.execute('SELECT COUNT(*),COALESCE(SUM(length(pcm)),0) FROM frames').fetchone()
+        if session_id is not None and not store.db.execute('SELECT 1 FROM sessions WHERE id=?',(session_id,)).fetchone():
+            raise HTTPException(404,'Session not found.')
+        counts=store.db.execute('SELECT COUNT(*),COALESCE(SUM(length(pcm)),0) FROM frames WHERE (? IS NULL OR session_id=?)',(session_id,session_id)).fetchone()
         states=store.db.execute('SELECT id,title,state FROM sessions ORDER BY rowid DESC LIMIT 30').fetchall()
         history=store.db.execute('SELECT p.stage,p.state,p.created_at,p.updated_at,s.title FROM processing_attempts p JOIN sessions s ON s.id=p.session_id ORDER BY p.id DESC LIMIT 30').fetchall()
         runs=store.db.execute('SELECT r.metadata_json,s.title,r.created_at FROM intelligence_runs r JOIN sessions s ON s.id=r.session_id ORDER BY r.rowid DESC LIMIT 30').fetchall()
@@ -338,7 +461,7 @@ async def engineering_lab(request: Request):
         return {'active_speech_engine':engine,'intelligence_model':MODEL,'recording_active':recording_active,
                 'frames_stored':counts[0],'audio_bytes_stored':counts[1],
                 'frames_acknowledged':None,'queue_depth':None,'partial_latency':None,'stabilization_latency':None,
-                'vram':None,'residency':None,'telemetry':telemetry.aggregates(store.db),
+                'vram':None,'residency':None,'telemetry':telemetry.aggregates(store.db,session_id),
                 'sessions':[{'id':r[0],'title':r[1],'state':session_state(r[0],r[2])} for r in states],
                 'jobs':[dict(zip(('stage','state','created_at','updated_at','meeting_title'),r)) for r in history],
                 'intelligence_runs':[dict(json.loads(meta),meeting_title=title,created_at=created) for meta,title,created in runs]}
@@ -399,7 +522,7 @@ async def dashboard_metrics(request: Request):
         reviews=store.db.execute("""SELECT COUNT(*) FROM canonical_events c JOIN sessions s ON s.id=c.session_id
             JOIN transcript_selection t ON t.session_id=c.session_id AND t.version_id=c.version_id
             JOIN notes_jobs n ON n.session_id=c.session_id AND n.state='ready'
-            WHERE s.archived=0 AND c.active=1 AND c.review_state='unreviewed'""").fetchone()[0]
+            WHERE s.archived=0 AND c.active=1 AND c.review_state='unreviewed' AND json_extract(c.payload_json,'$.kind')!='context'""").fetchone()[0]
         issues=sum(len(domain.audit(store,s)['issues']) for s in session_ids)
         return {'meetings':len(session_ids),'decisions':sum(r['kind']=='decision' for r in records),
                 'active_commitments':sum(r['kind']=='commitment' and r['status'] not in ('completed','cancelled','rejected') for r in records),
@@ -413,6 +536,22 @@ async def create_share(session_id: str, body: ShareRequest, request: Request):
     store = FrameStore(DATA / 'receipts.db')
     try:
         return sharing.create(store, session_id, body.version_id, body.hours, body.include_evidence)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    finally:
+        store.close()
+
+
+@app.get('/api/sessions/{session_id}/share-eligibility')
+async def share_eligibility(session_id: str, version_id: str, request: Request):
+    require_admin(request)
+    store = FrameStore(DATA / 'receipts.db')
+    try:
+        snapshot = sharing.make_snapshot(store, session_id, version_id)
+        return {'eligible': bool(snapshot['records'] or snapshot['summary_review'] == 'Human approved'),
+                'reviewed_records': len(snapshot['records']), 'approved_summary': snapshot['summary_review'] == 'Human approved'}
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     finally:
@@ -521,9 +660,14 @@ async def list_sessions(request: Request, archived: bool = False):
     try:
         rows = store.db.execute('''SELECT s.id,s.title,s.state,s.created_at,s.archived,
             (SELECT MAX(capture_ms + length(pcm)/32) FROM frames f WHERE f.session_id=s.id),
-            (SELECT state FROM notes_jobs n WHERE n.session_id=s.id)
+            (SELECT state FROM notes_jobs n WHERE n.session_id=s.id),
+            (SELECT GROUP_CONCAT(channel) FROM (SELECT DISTINCT channel FROM frames f WHERE f.session_id=s.id ORDER BY channel)),
+            (SELECT COUNT(*) FROM canonical_events c JOIN transcript_selection t ON t.session_id=c.session_id AND t.version_id=c.version_id
+             WHERE c.session_id=s.id AND c.active=1 AND c.review_state='unreviewed' AND json_extract(c.payload_json,'$.kind')!='context')
             FROM sessions s WHERE s.archived=? ORDER BY s.rowid DESC LIMIT 100''',(int(archived),)).fetchall()
-        return {'sessions': [{'id': row[0], 'title': row[1], 'state': session_state(row[0], row[2]), 'created_at':row[3], 'archived':bool(row[4]), 'duration_ms':row[5], 'notes_state':row[6]} for row in rows]}
+        return {'sessions': [{'id': row[0], 'title': row[1], 'state': session_state(row[0], row[2]), 'created_at':row[3], 'archived':bool(row[4]), 'duration_ms':row[5], 'notes_state':row[6],
+                              'channels':[int(c) for c in row[7].split(',')] if row[7] else [],
+                              'review_state': ('pending' if row[8] else 'no_pending') if row[6]=='ready' else 'unavailable'} for row in rows]}
     finally:
         store.close()
 
@@ -549,7 +693,7 @@ async def session_detail(session_id: str, request: Request):
         if canonical:
             notes['claims'] = canonical
         notes['proposals'] = reconciliation.propose(notes['claims'],version) if version else []
-        notes['review_queue'] = [c for c in notes['claims'] if c.get('human_review_status', 'unreviewed') == 'unreviewed']
+        notes['review_queue'] = [c for c in notes['claims'] if c.get('human_review_status', 'unreviewed') == 'unreviewed' and c.get('kind') != 'context']
         operational=[c for c in notes['claims'] if c.get('kind')!='context']
         if notes['state']!='ready' or not operational:
             notes['review_state']='unavailable'
@@ -565,7 +709,11 @@ async def session_detail(session_id: str, request: Request):
         notes['closure_state'] = audit['state']
         diarization=store.db.execute('SELECT state,error,output_version FROM diarization_jobs WHERE session_id=?',(session_id,)).fetchone()
         duration=store.db.execute('SELECT MAX(capture_ms + length(pcm)/32) FROM frames WHERE session_id=?',(session_id,)).fetchone()[0]
-        return {'id': session[0], 'title': session[1], 'created_at':session[3], 'duration_ms':duration, 'state': session_state(session[0], session[2]), 'channels': channels, 'notes': notes, 'summary': summaries.current(store,session_id,version) if version else None, 'diarization':{'state':diarization[0],'error':diarization[1],'version_id':diarization[2]} if diarization else {'state':'not_started'}, 'pipeline':jobs.pipeline(store.db,session_id), 'processing_attempts':jobs.history(store.db,session_id), 'transcript_coverage': coverage[0] if coverage else 'unknown',
+        highlights=[{'id':r[0],'capture_ms':r[1]} for r in store.db.execute('SELECT id,capture_ms FROM meeting_highlights WHERE session_id=? ORDER BY capture_ms,id',(session_id,))]
+        speech=store.db.execute('SELECT requested_engine,actual_engine,cpu_fallback_enabled,failures_json FROM speech_selection WHERE session_id=?',(session_id,)).fetchone()
+        language=store.db.execute('SELECT selected,detected_json FROM speech_languages WHERE session_id=?',(session_id,)).fetchone()
+        participation=store.db.execute('SELECT provider,mode,admission_confirmed,notice_confirmed,companion_enabled,external_ref FROM meeting_participation WHERE session_id=?',(session_id,)).fetchone()
+        return {'id': session[0], 'title': session[1], 'created_at':session[3], 'duration_ms':duration, 'state': session_state(session[0], session[2]), 'channels': channels, 'journal':store.journal_coverage(session_id), 'highlights':highlights, 'participation':dict(zip(('provider','mode','operator_admitted','notice_confirmed','companion_enabled','external_ref'),participation)) if participation else None, 'language':{'selected':language[0],'detected':json.loads(language[1])} if language else None, 'speech':{'requested':speech[0],'actual':speech[1],'cpu_fallback_enabled':bool(speech[2]),'failures':json.loads(speech[3])} if speech else None, 'notes': notes, 'summary': summaries.current(store,session_id,version) if version else None, 'diarization':{'state':diarization[0],'error':diarization[1],'version_id':diarization[2]} if diarization else {'state':'not_started'}, 'pipeline':jobs.pipeline(store.db,session_id), 'processing_attempts':jobs.history(store.db,session_id), 'transcript_coverage': coverage[0] if coverage else 'unknown',
                 'version_id': version, 'versions': [{'id': r[0], 'source': r[1], 'created_at': r[2]} for r in versions],
                 'refinement': {'state': refinement[0], 'error': refinement[1]} if refinement else {'state': 'not_started', 'error': None},
                 'lines': [{'id': r[0], 'channel': r[1], 'start_ms': r[2], 'end_ms': r[3], 'text': r[4], 'speaker': r[5]} for r in revisions] if version else [{'id': f'L{r[0]}', 'channel': r[1], 'start_ms': r[2], 'end_ms': r[3], 'text': r[4]} for r in lines]}
@@ -645,7 +793,10 @@ async def process_notes(session_id: str):
                             'duration_seconds':time.monotonic()-started}
                     store.db.execute('INSERT INTO intelligence_runs(id,session_id,version_id,metadata_json,diagnostics_json) VALUES (?,?,?,?,?)',
                         (failed['run_id'],session_id,version,json.dumps(failed),json.dumps(locals().get('diagnostics',[]),ensure_ascii=False)))
-                store.db.execute("INSERT OR REPLACE INTO notes_jobs VALUES (?, 'unavailable', NULL, ?)", (session_id, str(exc)[:300] or type(exc).__name__))
+                selected=store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(session_id,)).fetchone()
+                same_version='version' not in locals() or (selected and selected[0]==version)
+                if same_version:
+                    store.db.execute("INSERT INTO notes_jobs VALUES (?, 'unavailable', NULL, ?) ON CONFLICT(session_id) DO UPDATE SET state='unavailable',result_json=NULL,error=excluded.error WHERE notes_jobs.state IN ('queued','processing')", (session_id, str(exc)[:300] or type(exc).__name__))
         finally:
             if client:
                 try:
@@ -666,6 +817,8 @@ async def process_refinement(session_id: str, *, release_reservation: bool = Tru
                 if recording_active or (active_worker and active_worker.thread.is_alive()):
                     raise RuntimeError('Recording or speech engine is still active; retry later.')
                 input_version = store.ensure_live_version(session_id)
+                label_rows=store.db.execute('SELECT channel,t_start_ms,t_end_ms,speaker FROM revision_lines WHERE version_id=? AND speaker IS NOT NULL AND trim(speaker)!=\'\'',(input_version,)).fetchall() if input_version else []
+                labeled=[{'channel':r[0],'start_ms':r[1],'end_ms':r[2],'speaker':r[3]} for r in label_rows]
                 model = ROOT / 'models' / 'faster-whisper-small'
                 if not all((model / name).is_file() for name in ('model.bin', 'config.json', 'tokenizer.json')):
                     raise RuntimeError('Whisper Small model is not installed locally; see docs/ASR_BENCHMARK.md.')
@@ -689,6 +842,10 @@ async def process_refinement(session_id: str, *, release_reservation: bool = Tru
                 if proc.returncode:
                     raise RuntimeError(stderr.decode('utf-8', errors='replace')[-500:])
                 lines = json.loads(stdout)
+                if labeled:
+                    lines,issues=speaker_diarization.transfer_labels(labeled,lines)
+                    if issues:
+                        raise RuntimeError('Speaker labels need review before refinement: '+ ' '.join(issues))
                 store.create_version(session_id, 'whisper-small', lines, expected_selection=input_version)
                 with store.db:
                     store.db.execute("UPDATE refinement_jobs SET state='ready', error=NULL WHERE session_id=?", (session_id,))
@@ -780,10 +937,16 @@ async def process_after_stop(session_id: str, worker):
             selected=store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(session_id,)).fetchone()
             version=selected[0] if selected else None
             if not state or state[0] != 'ready':
-                with store.db: jobs.step(store.db,pipeline_id,'refinement','blocked',state[1] if state else 'Refinement did not complete.',output_version=version)
-                return
-            with store.db:
-                jobs.step(store.db,pipeline_id,'refinement','completed',output_version=version)
+                coverage=store.db.execute('SELECT state FROM transcript_coverage WHERE session_id=?',(session_id,)).fetchone()
+                has_lines=bool(version and store.db.execute('SELECT 1 FROM revision_lines WHERE version_id=? LIMIT 1',(version,)).fetchone())
+                reason=state[1] if state and state[1] else 'Refinement did not complete.'
+                if not coverage or coverage[0]!='finished' or not has_lines:
+                    with store.db: jobs.step(store.db,pipeline_id,'refinement','blocked',reason,output_version=version)
+                    return
+                with store.db: jobs.step(store.db,pipeline_id,'refinement','skipped','Refinement unavailable; using the complete live transcript. '+reason,input_version=version,output_version=version)
+            else:
+                with store.db:
+                    jobs.step(store.db,pipeline_id,'refinement','completed',output_version=version)
         finally:
             store.close()
         model_dir=ROOT/'models'/'speaker-diarization'
@@ -971,7 +1134,10 @@ async def start_notes(session_id: str, request: Request):
 
 @app.get('/api/sessions/{session_id}/audio/{channel}')
 async def session_audio(session_id: str, channel: int, request: Request):
-    require_admin(request)
+    cookie_ok = (request.headers.get('sec-fetch-site') == 'same-origin' and
+                 secrets.compare_digest(request.cookies.get('verdict_audio', ''), TOKEN))
+    if not cookie_ok:
+        require_admin(request)
     if channel not in (0, 1):
         raise HTTPException(404)
     store = FrameStore(DATA / 'receipts.db')
@@ -992,10 +1158,18 @@ async def session_audio(session_id: str, channel: int, request: Request):
         try:
             unit, spec = requested.split('=', 1)
             first, last = spec.split('-', 1)
-            if unit != 'bytes' or not first or ',' in spec:
+            if unit != 'bytes' or ',' in spec or (first and not first.isascii()) or (last and not last.isascii()):
                 raise ValueError()
-            start = int(first)
-            end = min(int(last), total - 1) if last else total - 1
+            if first:
+                if not first.isdecimal() or (last and not last.isdecimal()):
+                    raise ValueError()
+                start = int(first)
+                end = min(int(last), total - 1) if last else total - 1
+            else:
+                if not last.isdecimal() or int(last) == 0:
+                    raise ValueError()
+                start = max(0, total - int(last))
+                end = total - 1
             if start < 0 or start > end or start >= total:
                 raise ValueError()
             status = 206
@@ -1022,17 +1196,34 @@ async def record(ws: WebSocket):
     session = None
     worker = None
     pump = None
+    heartbeat_task = None
+    actual_engine = None
     send_lock = asyncio.Lock()
     coverage_incomplete = False
     completed = False
+    stopping = False
     def save_metric(metric,value):
         try:
             with store.db: telemetry.record(store.db,session,metric,value)
         except (ValueError,sqlite3.Error):
             pass  # Diagnostics must not interrupt audio capture.
+    def save_recognition_failure(reason):
+        try:
+            row=store.db.execute('SELECT failures_json,actual_engine FROM speech_selection WHERE session_id=?',(session,)).fetchone()
+            if row:
+                failures=json.loads(row[0]);failures.append({'engine':row[1],'stage':'runtime','reason':str(reason)[:300]})
+                with store.db: store.db.execute('UPDATE speech_selection SET failures_json=? WHERE session_id=?',(json.dumps(failures[-10:]),session))
+        except (ValueError,sqlite3.Error):
+            pass
     async def send(payload):
         async with send_lock:
             await ws.send_json(payload)
+
+    async def companion_heartbeat():
+        while True:
+            await asyncio.sleep(5)
+            with store.db:
+                store.db.execute('UPDATE meeting_participation SET last_heartbeat=? WHERE session_id=? AND companion_enabled=1',(time.time(),session))
 
     async def pump_events():
         nonlocal coverage_incomplete
@@ -1044,15 +1235,27 @@ async def record(ws: WebSocket):
                 dead_polls=dead_polls+1 if not worker.thread.is_alive() else 0
                 if dead_polls>=10:
                     coverage_incomplete=True
+                    save_recognition_failure('Speech worker exited unexpectedly.')
                     await send({'type':'asr.status','state':'degraded','reason':'Speech worker exited unexpectedly. Audio remains saved; transcript coverage is incomplete.'})
                     return
                 await asyncio.sleep(.05)
                 continue
             dead_polls=0
             if event['type'] == 'asr.done':
+                if not stopping:
+                    coverage_incomplete=True
+                    save_recognition_failure('Speech worker stopped while recording.')
+                    await send({'type':'asr.status','state':'unavailable','reason':'Speech worker stopped. Audio remains saved; live transcript coverage is incomplete.'})
                 return
             if event['type'] == 'asr.status' and event['state'] in ('unavailable','degraded'):
                 coverage_incomplete = True
+                save_recognition_failure(event.get('reason') or 'Speech recognition became unavailable.')
+            if event['type']=='asr.language':
+                channel=event.get('channel'); lang=event.get('language'); probability=event.get('probability')
+                if channel in (0,1) and isinstance(lang,str) and len(lang)<=8 and (probability is None or (isinstance(probability,(int,float)) and not isinstance(probability,bool) and 0<=probability<=1)):
+                    row=store.db.execute('SELECT detected_json FROM speech_languages WHERE session_id=?',(session,)).fetchone()
+                    detected=json.loads(row[0]);detected[str(channel)]={'language':lang,'probability':probability,'source':'live'}
+                    with store.db: store.db.execute('UPDATE speech_languages SET detected_json=? WHERE session_id=?',(json.dumps(detected),session))
             measurements=event.pop('_telemetry',{})
             if isinstance(measurements,dict):
                 for metric,value in measurements.items(): save_metric(metric,value)
@@ -1071,25 +1274,50 @@ async def record(ws: WebSocket):
             raise ValueError('invalid title')
         if recording_active or notes_lock.locked() or scheduled_sessions or (active_worker and active_worker.thread.is_alive()):
             raise ValueError('Another recording or notes job is active')
-        recording_active = True
-        session = store.start(title, True)
-        active_session = session
         allowed = {0 if ch == 'mic' else 1 for ch in start['channels']}
         engine_choice = start.get('speech_engine') or os.environ.get('VERDICT_LIVE_ASR', 'zipformer').lower()
         vocabulary = start.get('vocabulary')
         interval = start.get('update_seconds', 2)
         auto_diarize=start.get('auto_diarize',os.environ.get('VERDICT_AUTO_DIARIZE','').lower() in ('1','true','yes'))
-        if not isinstance(auto_diarize,bool) or not isinstance(engine_choice, str) or (vocabulary is not None and (not isinstance(vocabulary, str) or len(vocabulary) > 1000)) or not isinstance(interval, (int, float)) or not 0.5 <= interval <= 8:
+        fallback=start.get('cpu_fallback',False)
+        language=start.get('language','en')
+        target=start.get('meeting_url')
+        admitted=start.get('operator_admitted',False)
+        notice=start.get('participant_notice',False)
+        if not isinstance(admitted,bool) or not isinstance(notice,bool): raise ValueError('invalid participation settings')
+        provider='Manual capture'
+        external_ref=None
+        if target:
+            provider=validate_target(target)['provider']
+            if not admitted or not notice or 'tab' not in start['channels']: raise ValueError('attended participation requires operator admission, notice and tab audio')
+            parsed=urlsplit(target)
+            external_ref=hmac.new(TOKEN.encode(),(parsed.hostname.lower()+parsed.path).encode(),hashlib.sha256).hexdigest()
+        if not isinstance(auto_diarize,bool) or not isinstance(fallback,bool) or engine_choice not in ('whisper','zipformer') or language not in ('auto','en','hi','es','fr','de','pt','it','ja','ko','zh') or (engine_choice=='zipformer' and language!='en') or (vocabulary is not None and (not isinstance(vocabulary, str) or len(vocabulary) > 1000)) or isinstance(interval,bool) or not isinstance(interval, (int, float)) or not 0.5 <= interval <= 8:
             raise ValueError('invalid speech settings')
-        if engine_choice == 'whisper':
-            worker = WhisperProcessWorker(ROOT / 'models' / 'faster-whisper-small', vocabulary, interval)
-        elif engine_choice == 'zipformer':
-            worker = ASRWorker(ROOT / 'models' / 'sherpa-onnx-streaming-zipformer-en-2023-06-26')
-        else:
-            raise RuntimeError('VERDICT_LIVE_ASR must be whisper or zipformer')
+        recording_active = True
+        session = store.start(title, True)
+        active_session = session
+        with store.db:
+            store.db.execute('INSERT INTO speech_languages(session_id,selected) VALUES (?,?)',(session,language))
+            store.db.execute('INSERT INTO meeting_participation(session_id,provider,mode,admission_confirmed,notice_confirmed,external_ref) VALUES (?,?,?,?,?,?)',(session,provider,'attended' if target else 'manual',int(admitted),int(notice),external_ref))
+        worker,actual_engine,failures=await speech_selection.choose(
+            engine_choice,fallback and language=='en',
+            lambda: WhisperProcessWorker(ROOT / 'models' / 'faster-whisper-small', vocabulary, interval, language),
+            lambda: ASRWorker(ROOT / 'models' / 'sherpa-onnx-streaming-zipformer-en-2023-06-26'))
+        if not actual_engine and engine_choice=='whisper' and fallback and language!='en':
+            failures.append({'engine':'zipformer','reason':'English-only fallback was not used for this language selection.'})
         active_worker = worker
-        await send({'type': 'ready', 'session_id': session, 'transcription': 'starting', 'engine': engine_choice})
-        pump = asyncio.create_task(pump_events())
+        with store.db:
+            store.db.execute('INSERT INTO speech_selection VALUES (?,?,?,?,?)',(session,engine_choice,actual_engine,int(fallback),json.dumps(failures)))
+        heartbeat_task=asyncio.create_task(companion_heartbeat())
+        await send({'type': 'ready', 'session_id': session, 'transcription': 'starting' if actual_engine else 'unavailable', 'engine': engine_choice})
+        reason='; '.join(f"{x['engine']}: {x['reason']}" for x in failures)
+        if actual_engine:
+            await send({'type':'asr.status','state':'ready','engine':actual_engine,'reason':reason})
+            pump = asyncio.create_task(pump_events())
+        else:
+            coverage_incomplete=True
+            await send({'type':'asr.status','state':'unavailable','reason':(reason or 'No recognition engine was initialized.')+' Audio-only recording; full-recording refinement can be attempted after saving.'})
         started = time.monotonic()
         while True:
             message = await ws.receive()
@@ -1106,13 +1334,26 @@ async def record(ws: WebSocket):
                 await send({'type': 'ack', 'channel': frame.channel, 'sequence': ack, 'durable': True})
                 if frame.sequence % 20 == 0:
                     save_metric('journal_ms',journal_ms)
-                if not replayed and not coverage_incomplete and not worker.push(frame):
+                if not replayed and not coverage_incomplete and worker is not None and not worker.push(frame):
                     coverage_incomplete = True
+                    save_recognition_failure('Inference queue full; live transcript is incomplete.')
                     await send({'type': 'asr.status', 'state': 'degraded', 'reason': 'Inference queue full; audio remains saved, transcript is incomplete.'})
             elif message.get('text') is not None:
                 control = json.loads(message['text'])
+                if isinstance(control,dict) and control.get('type')=='highlight':
+                    position=control.get('capture_ms')
+                    if isinstance(position,bool) or not isinstance(position,int) or not 0<=position<=8*3600*1000:
+                        raise ValueError('invalid highlight position')
+                    end=store.db.execute('SELECT MAX(capture_ms + length(pcm)/32) FROM frames WHERE session_id=?',(session,)).fetchone()[0]
+                    if end is None:
+                        await send({'type':'highlight.status','state':'unavailable','reason':'No audio has been saved yet.'})
+                    else:
+                        with store.db:
+                            cursor=store.db.execute('INSERT INTO meeting_highlights(session_id,capture_ms) VALUES (?,?)',(session,min(position,int(end))))
+                        await send({'type':'highlight.status','state':'saved','capture_ms':min(position,int(end)),'id':cursor.lastrowid})
+                    continue
                 if isinstance(control,dict) and control.get('type')=='telemetry':
-                    if control.get('metric') not in ('ack_round_trip_ms','audio_position_to_paint_opportunity_ms'):
+                    if control.get('metric') not in ('ack_round_trip_ms','audio_position_to_paint_opportunity_ms','partial_audio_position_to_paint_ms','final_audio_position_to_paint_ms','browser_receive_to_paint_opportunity_ms'):
                         raise ValueError('invalid telemetry metric')
                     value=control.get('value')
                     if isinstance(value,bool) or not isinstance(value,(int,float)) or not 0<=value<=600000: raise ValueError('invalid telemetry value')
@@ -1120,15 +1361,17 @@ async def record(ws: WebSocket):
                     continue
                 if not isinstance(control, dict) or control.get('type') != 'stop':
                     raise ValueError('invalid control')
-                if not worker.finish():
+                stopping=True
+                if actual_engine and worker and not worker.finish():
                     coverage_incomplete = True
-                try:
-                    await asyncio.wait_for(asyncio.shield(pump), timeout=15)
-                except asyncio.TimeoutError:
-                    coverage_incomplete = True
-                    if isinstance(worker, WhisperProcessWorker) and worker.thread.is_alive():
-                        worker.thread.terminate()
-                        await asyncio.to_thread(worker.thread.join, 5)
+                if pump:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pump), timeout=15)
+                    except asyncio.TimeoutError:
+                        coverage_incomplete = True
+                        if worker and callable(getattr(worker.thread,'terminate',None)) and worker.thread.is_alive():
+                            worker.thread.terminate()
+                            await asyncio.to_thread(worker.thread.join, 5)
                 with store.db:
                     changed=store.db.execute("UPDATE sessions SET state='stopped' WHERE id=? AND state='recording'",(session,))
                     if changed.rowcount!=1: raise ValueError('session is not recording')
@@ -1145,12 +1388,20 @@ async def record(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        if heartbeat_task:
+            heartbeat_task.cancel()
+            try: await heartbeat_task
+            except asyncio.CancelledError: pass
         if worker and worker.thread.is_alive():
             worker.finish()
-            if not completed and isinstance(worker, WhisperProcessWorker):
+            if not completed and callable(getattr(worker.thread,'terminate',None)):
                 worker.thread.terminate()
                 await asyncio.to_thread(worker.thread.join, 5)
         if session:
+            with store.db:
+                store.db.execute('UPDATE meeting_participation SET companion_enabled=0 WHERE session_id=?',(session,))
+                store.db.execute('UPDATE companion_participants SET revoked=1 WHERE session_id=?',(session,))
+                store.db.execute('UPDATE companion_invitations SET revoked=1 WHERE session_id=?',(session,))
             if not completed:
                 with store.db:
                     store.db.execute("INSERT OR REPLACE INTO transcript_coverage VALUES (?, 'incomplete')", (session,))

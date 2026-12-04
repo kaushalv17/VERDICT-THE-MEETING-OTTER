@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 from pathlib import Path
 import pytest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -147,6 +147,38 @@ def test_reducer_rejected_deadline_and_conflicting_owner():
     assert state['owner']=='Mira' and state['conflicts'][0]['type']=='conflicting_assignments'
 
 
+@pytest.mark.parametrize('quote', [
+    'If the release is approved, Mira will prepare the plan by Tuesday.',
+    'We did not assign Mira to prepare the plan.',
+    '“Mira will prepare the plan by Tuesday.”',
+])
+def test_non_assertions_do_not_create_assignment_fields(quote):
+    event={'id':'conditional','event_type':'assignment','owner':'Mira','deadline':'Tuesday','citations':[{'quote':quote}]}
+    state=reconciliation.reduce_lifecycle([event])
+    assert state['owner'] is None and state['deadline'] is None
+    assert state['transitions'][0]['state']=='unresolved_non_assertion'
+    assert state['personal_acceptance']=='unknown'
+
+
+def test_hypothetical_decision_stays_proposed():
+    claim={'id':'d','kind':'decision','event_type':'decision','status':'accepted',
+           'text':'Adopt the database','citations':[{'quote':'If testing succeeds, we will adopt the database.'}]}
+    assert reconciliation.propose([claim], 'v')[0]['status']=='proposed'
+
+
+def test_completion_then_reopening_remains_a_reviewable_suggestion():
+    def event(i,kind,quote,**fields):
+        return {'id':str(i),'event_type':kind,'kind':'action' if kind=='assignment' else kind,
+                'text':quote,'task_reference':'inventory audit','citations':[{'quote':quote}],**fields}
+    claims=[event(1,'assignment','Mina will audit inventory.',owner='Mina'),
+            event(2,'completion','The inventory audit is complete.'),
+            event(3,'reopening','Reopen the inventory audit.')]
+    proposal=reconciliation.propose(claims,'revision')[0]
+    assert proposal['status']=='assigned' and proposal['personal_acceptance']=='unknown'
+    assert proposal['transitions'][-1]['state']=='reopened_review_required'
+    assert proposal['review_state']=='unreviewed'
+
+
 def test_revision_can_preserve_explicit_old_date_without_initial_assignment():
     events=[{'id':'1','event_type':'deadline_revision','deadline':'Friday','citations':[{'quote':'Move the deadline from Monday to Friday.'}]}]
     state=reconciliation.reduce_lifecycle(events)
@@ -182,4 +214,131 @@ def test_lifecycle_link_remains_unresolved_when_task_is_ambiguous():
             event(2,'assignment','Sam will test the service API.','service_api',owner='Sam'),
             event(3,'deadline_revision','Move the service API deadline from Tuesday to Thursday.','service_api_deadline',deadline='Thursday')]
     groups=reconciliation.propose(claims,'v')
-    assert len(groups)==2 and all(g['deadline'] is None for g in groups)
+    assert len(groups)==3 and all(g['deadline'] is None for g in groups)
+    assert groups[2]['unresolved_relationship'] and [e['id'] for e in groups[2]['events']]==['3']
+
+
+def test_conflicting_deadline_acceptance_does_not_confirm_pending_change():
+    def e(i,kind,quote,**fields):
+        return {'id':str(i),'event_type':kind,'citations':[{'quote':quote}],**fields}
+    state=reconciliation.reduce_lifecycle([
+        e(1,'assignment','Mira will prepare the report by Tuesday.',owner='Mira',deadline='Tuesday'),
+        e(2,'deadline_revision','We suggest moving the deadline from Tuesday to Thursday.',deadline='Thursday'),
+        e(3,'deadline_acceptance','I accept the new deadline and will deliver by Friday.')])
+    assert state['deadline']=='Tuesday' and state['pending_deadline']['value']=='Thursday'
+    assert state['conflicts'][0]['type']=='conflicting_deadline_acceptance'
+    assert state['personal_acceptance']=='unknown'
+
+
+def test_competing_pending_changes_are_not_silently_overwritten():
+    def e(i,kind,quote,**fields): return {'id':str(i),'event_type':kind,'citations':[{'quote':quote}],**fields}
+    state=reconciliation.reduce_lifecycle([e(1,'assignment','Prepare it by Tuesday.',deadline='Tuesday'),
+        e(2,'deadline_revision','Suggest moving from Tuesday to Thursday.',deadline='Thursday'),
+        e(3,'deadline_revision','Suggest moving from Tuesday to Friday.',deadline='Friday'),
+        e(4,'ownership_proposal','Suggest transfer to Lee.',owner='Lee'),
+        e(5,'ownership_proposal','Suggest transfer to Sam.',owner='Sam')])
+    assert state['pending_deadline']['value']=='Thursday' and state['pending_ownership']['value']=='Lee'
+    assert {c['type'] for c in state['conflicts']}=={'conflicting_deadline_proposals','conflicting_ownership_proposals'}
+
+
+def test_unidentified_acceptance_links_only_to_one_matching_pending_deadline():
+    def e(i,kind,quote,ref,**fields): return {'id':str(i),'kind':'action' if kind=='assignment' else kind,'event_type':kind,'text':quote,'task_reference':ref,'citations':[{'quote':quote}],**fields}
+    claims=[e(1,'assignment','Prepare the release notes by Tuesday.','release_notes',deadline='Tuesday'),
+            e(2,'deadline_revision','Suggest moving the release notes from Tuesday to Thursday.','release_notes_deadline',deadline='Thursday'),
+            e(3,'deadline_acceptance','I accept the new deadline and will deliver by Thursday.',None)]
+    group=reconciliation.propose(claims,'v')[0]
+    assert group['deadline']=='Thursday' and len(group['events'])==3
+    assert group['personal_acceptance']=='unknown'
+
+
+def test_deadline_acceptance_with_other_object_does_not_link_by_date_alone():
+    def e(i,kind,text,ref,**kw):
+        return {'id':str(i),'kind':'action' if kind=='assignment' else kind,'event_type':kind,'text':text,'task_reference':ref,'citations':[{'quote':text}],**kw}
+    claims=[e(1,'assignment','Prepare the release notes by Tuesday.','release_notes',deadline='Tuesday'),
+            e(2,'deadline_revision','Suggest moving the release notes from Tuesday to Thursday.','release_notes_deadline',deadline='Thursday'),
+            e(3,'deadline_acceptance','I accept the new deadline for design review by Thursday.','design_review_deadline')]
+    group=reconciliation.propose(claims,'v')[0]
+    assert len(group['events'])==2 and group['deadline']=='Tuesday'
+    assert group['pending_deadline']['value']=='Thursday'
+
+
+def test_anaphoric_acceptance_does_not_jump_over_another_task():
+    def e(i,kind,text,ref,**kw):
+        return {'id':str(i),'kind':'action' if kind=='assignment' else kind,'event_type':kind,'text':text,'task_reference':ref,'citations':[{'quote':text}],**kw}
+    claims=[e(1,'assignment','Prepare release notes by Tuesday.','release_notes',deadline='Tuesday'),
+            e(2,'deadline_revision','Suggest moving release notes from Tuesday to Thursday.','release_notes_deadline',deadline='Thursday'),
+            e(3,'assignment','Test the service API.','service_api_testing'),
+            e(4,'deadline_acceptance','I accept the new deadline by Thursday.',None)]
+    groups=reconciliation.propose(claims,'v')
+    assert groups[0]['deadline']=='Tuesday' and groups[0]['pending_deadline']['value']=='Thursday'
+    assert all(e['id']!='4' for g in groups[:2] for e in g['events'])
+    assert groups[-1]['unresolved_relationship'] and groups[-1]['events'][0]['id']=='4'
+
+
+def test_multiword_deadline_acceptance_does_not_truncate_or_guess():
+    def e(i,kind,text,**kw): return {'id':str(i),'event_type':kind,'citations':[{'quote':text}],**kw}
+    proposed=[e(1,'assignment','The plan is due Tuesday.',deadline='Tuesday'),
+              e(2,'deadline_revision','Suggest moving the date to next Monday.',deadline='next Monday')]
+    accepted=reconciliation.reduce_lifecycle(proposed+[e(3,'deadline_acceptance','I accept the new date and will deliver by next Monday.')])
+    assert accepted['deadline']=='next Monday'
+    uncertain=reconciliation.reduce_lifecycle(proposed+[e(3,'deadline_acceptance','I accept the new date and will deliver by next Friday.')])
+    assert uncertain['deadline']=='Tuesday' and uncertain['pending_deadline']['value']=='next Monday'
+    assert uncertain['conflicts'][0]['type']=='ambiguous_deadline_acceptance'
+
+
+def test_deadline_revision_target_must_match_the_explicit_from_to_relation():
+    events=[{'id':'1','event_type':'assignment','deadline':'Tuesday','citations':[{'quote':'The plan is due Tuesday.'}]},
+            {'id':'2','event_type':'deadline_revision','deadline':'Friday','citations':[{'quote':'Move the date from Tuesday to Thursday; Friday is another milestone.'}]}]
+    state=reconciliation.reduce_lifecycle(events)
+    assert state['deadline']=='Tuesday' and state['pending_deadline'] is None
+    assert state['conflicts'][0]['type']=='deadline_revision_target_mismatch'
+
+@pytest.mark.parametrize(('quote','owner_pending','deadline_pending'), [
+    ('Reject the ownership transfer.', False, True),
+    ('Reject the proposed deadline.', True, False),
+    ('No, not that.', True, True),
+])
+def test_explicit_rejection_disambiguates_simultaneous_pending_changes(quote, owner_pending, deadline_pending):
+    def ev(i, kind, source, **values):
+        return {'id':str(i), 'event_type':kind, 'citations':[{'quote':source}], **values}
+    events=[ev(1,'assignment','Mira will prepare the plan by Tuesday.',owner='Mira',deadline='Tuesday'),
+            ev(2,'ownership_proposal','Suggest transfer to Sam.',owner='Sam'),
+            ev(3,'deadline_revision','Suggest moving Tuesday to Thursday.',deadline='Thursday'),
+            ev(4,'rejection',quote)]
+    state=reconciliation.reduce_lifecycle(events)
+    assert bool(state['pending_ownership']) is owner_pending
+    assert bool(state['pending_deadline']) is deadline_pending
+    assert state['owner']=='Mira' and state['deadline']=='Tuesday'
+    assert state['personal_acceptance']=='unknown'
+
+
+def test_multiword_deadline_history_remains_literal_and_field_evidence_is_exact():
+    event={'id':'r','event_type':'deadline_revision','deadline':'April 5, 2026','citations':[{'line_id':'line','start_char':10,'end_char':73,'quote':'Suggest moving from March 3, 2026 to April 5, 2026.'}]}
+    state=reconciliation.reduce_lifecycle([event])
+    assert state['deadline']=='March 3, 2026'
+    assert state['pending_deadline']['value']=='April 5, 2026'
+    source=state['field_support']['deadline']['literal_citations'][0]
+    assert source['quote']=='March 3, 2026' and source['start_char']==10+event['citations'][0]['quote'].index('March')
+
+
+def test_disagreement_cannot_confirm_a_proposed_deadline():
+    def ev(id,kind,quote,**kwargs): return {'id':id,'event_type':kind,'citations':[{'quote':quote}],**kwargs}
+    items=[ev('a','assignment','Complete the review by Friday.',deadline='Friday'),
+           ev('b','deadline_revision','Suggest moving from Friday to next Monday.',deadline='next Monday'),
+           ev('c','deadline_acceptance','I do not agree to next Monday.')]
+    result=reconciliation.reduce_lifecycle(items)
+    assert result['deadline']=='Friday' and result['pending_deadline']['value']=='next Monday'
+    assert result['transitions'][-1]['state']=='unresolved_non_assertion'
+
+
+def test_similarly_named_assignments_with_distinct_owners_are_not_merged():
+    def e(id,owner): return {'id':id,'kind':'action','event_type':'assignment','task_reference':'release checklist','text':'Prepare release checklist','owner':owner,'citations':[{'quote':owner+' will prepare release checklist.'}]}
+    groups=reconciliation.propose([e('a','Lena'),e('b','Omar')],'v')
+    assert len(groups)==2 and {g['owner'] for g in groups}=={'Lena','Omar'}
+
+
+def test_unlinked_revision_remains_visible_as_uncertain_relationship():
+    event={'id':'r','kind':'action','event_type':'deadline_revision','text':'Revise inspection deadline','task_reference':'inspection review','deadline':'Monday','citations':[{'quote':'Suggest moving the inspection review deadline to Monday.'}]}
+    groups=reconciliation.propose([event],'v')
+    assert len(groups)==1 and groups[0]['events'][0]['id']=='r'
+    assert any('unresolved' in x for x in groups[0]['uncertainties'])

@@ -27,7 +27,10 @@ def source_material(store,results):
             if line:
                 text=line[0]; ref['timestamp_ms']=line[1]; ref['version_id']=line[2]
         elif result.get('record'):
-            record=result['record']; text='Reviewed record: '+str(record.get('text') or '')+'; status: '+str(record.get('status') or 'unknown')
+            record=result['record']; status=record.get('status') or 'unknown'
+            label=('Historical reviewed revision '+str(result['historical_revision']) if result.get('historical_revision') else 'Superseded reviewed decision' if status=='superseded' and result['kind']=='decision' else 'Superseded reviewed record' if status=='superseded' else 'Completed reviewed record' if status=='completed' else 'Closed reviewed record' if status in ('cancelled','rejected') else 'Current reviewed record')
+            text=label+': '+str(record.get('text') or '')+'; status: '+status
+            if result.get('historical_revision'): ref['historical_revision']=result['historical_revision']
             if record.get('owner'): text+='; owner: '+record['owner']
             if record.get('deadline'): text+='; deadline: '+record['deadline']
             if record.get('personal_acceptance'): text+='; personal acceptance: '+record['personal_acceptance']

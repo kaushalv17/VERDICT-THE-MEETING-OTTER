@@ -30,6 +30,9 @@ def render(version,claims):
     for group in propose(claims,version):
         label = 'Decisions' if group['kind']=='decision' else 'Responsibilities'
         detail=[]
+        if group['kind']=='decision':
+            detail.append('confirmed in conversation' if group['status']=='confirmed' else 'proposed in conversation')
+            detail.append('human review pending' if group['review_state']=='unreviewed' else 'reviewed source events')
         if group['owner']: detail.append('owner: '+group['owner'])
         if group['deadline']: detail.append('deadline: '+group['deadline'])
         if group['kind']=='commitment' and not group['deadline']: detail.append('deadline unspecified')

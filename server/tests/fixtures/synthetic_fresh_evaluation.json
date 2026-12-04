@@ -1,0 +1,238 @@
+{
+  "description": "New synthetic evaluation authored before any run; source/type labels are heuristic and require human adjudication.",
+  "scenarios": [
+    {
+      "id": "fresh_museum",
+      "split": "development",
+      "domain": "museum",
+      "lines": [
+        "The conservation plan is complete.",
+        "Reopen the conservation plan for the west wing."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "completion"
+        },
+        {
+          "source": 1,
+          "type": "reopening"
+        }
+      ]
+    },
+    {
+      "id": "fresh_bakery",
+      "split": "development",
+      "domain": "food service",
+      "lines": [
+        "We decided to close the shop on Sundays.",
+        "Marta will update the opening sign by Friday."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "decision"
+        },
+        {
+          "source": 1,
+          "type": "assignment",
+          "owner": "Marta",
+          "deadline": "Friday"
+        }
+      ]
+    },
+    {
+      "id": "fresh_theatre",
+      "split": "development",
+      "domain": "performing arts",
+      "lines": [
+        "We rejected the proposal to cancel rehearsal.",
+        "The seats are red."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "rejection"
+        }
+      ]
+    },
+    {
+      "id": "fresh_ecology",
+      "split": "development",
+      "domain": "environment",
+      "lines": [
+        "Zoe, can you review the wetland map by Wednesday?",
+        "I accept responsibility for that task."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "request",
+          "owner": "Zoe",
+          "deadline": "Wednesday"
+        },
+        {
+          "source": 1,
+          "type": "acceptance"
+        }
+      ]
+    },
+    {
+      "id": "fresh_workshop",
+      "split": "development",
+      "domain": "manufacturing",
+      "lines": [
+        "Move the machine inspection deadline from Tuesday to Thursday.",
+        "I accept the new deadline."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "deadline_revision",
+          "deadline": "Thursday"
+        },
+        {
+          "source": 1,
+          "type": "deadline_acceptance"
+        }
+      ]
+    },
+    {
+      "id": "fresh_school",
+      "split": "development",
+      "domain": "education",
+      "lines": [
+        "The training session is on Monday.",
+        "Ravi will prepare the handouts by next Friday."
+      ],
+      "events": [
+        {
+          "source": 1,
+          "type": "assignment",
+          "owner": "Ravi",
+          "deadline": "next Friday"
+        }
+      ]
+    },
+    {
+      "id": "fresh_harbor",
+      "split": "heldout",
+      "domain": "marine",
+      "lines": [
+        "Ada will inspect the harbor beacon.",
+        "Ben will clean the harbor beacon."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "assignment",
+          "owner": "Ada"
+        },
+        {
+          "source": 1,
+          "type": "assignment",
+          "owner": "Ben"
+        }
+      ]
+    },
+    {
+      "id": "fresh_orchard",
+      "split": "heldout",
+      "domain": "agriculture",
+      "lines": [
+        "The harvest count is complete.",
+        "Should we reopen the harvest count?",
+        "No, do not reopen the count."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "completion"
+        },
+        {
+          "source": 1,
+          "type": "reopening_proposed"
+        },
+        {
+          "source": 2,
+          "type": "reopening_rejected"
+        }
+      ]
+    },
+    {
+      "id": "fresh_choir",
+      "split": "heldout",
+      "domain": "music",
+      "lines": [
+        "Perhaps we could move practice if the hall is available.",
+        "The piano sounds good."
+      ],
+      "events": []
+    },
+    {
+      "id": "fresh_housing",
+      "split": "heldout",
+      "domain": "housing",
+      "lines": [
+        "Nell was originally responsible for the tenant survey.",
+        "I suggest transferring that responsibility to Luis.",
+        "Luis will now handle the tenant survey."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "historical_ownership",
+          "previous_owner": "Nell"
+        },
+        {
+          "source": 1,
+          "type": "ownership_proposal"
+        },
+        {
+          "source": 2,
+          "type": "ownership_confirmation",
+          "owner": "Luis"
+        }
+      ]
+    },
+    {
+      "id": "fresh_studio",
+      "split": "heldout",
+      "domain": "media",
+      "lines": [
+        "We decided to use the short recording.",
+        "The edit is not yet complete."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "decision"
+        },
+        {
+          "source": 1,
+          "type": "unresolved"
+        }
+      ]
+    },
+    {
+      "id": "fresh_transport",
+      "split": "heldout",
+      "domain": "transport",
+      "lines": [
+        "Please change the route review deadline from Monday to Wednesday.",
+        "No, reject the deadline change; keep Monday."
+      ],
+      "events": [
+        {
+          "source": 0,
+          "type": "deadline_revision",
+          "deadline": "Wednesday"
+        },
+        {
+          "source": 1,
+          "type": "rejection"
+        }
+      ]
+    }
+  ]
+}

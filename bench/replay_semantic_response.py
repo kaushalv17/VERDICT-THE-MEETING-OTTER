@@ -1,4 +1,4 @@
-﻿"""Replay recorded genuine Ollama responses; performs no inference or network access."""
+"""Replay recorded genuine Ollama responses; performs no inference or network access."""
 import asyncio
 import json
 import sys
@@ -17,7 +17,7 @@ async def main():
     saved = json.loads((ROOT/'data/semantic_verdict3_qwen17.json').read_text(encoding='utf-8'))
     entry = saved['fixtures']['verdict_3_actual.json']
     responses = [d for d in entry['diagnostics'] if d.get('raw_response') and d.get('pass') in ('canonical_routing','typed_field_repair','focused_empty_retry')]
-    fixture = json.loads((ROOT/'server/tests/fixtures/verdict_3_actual.json').read_text(encoding='utf-8'))
+    fixture = json.loads((ROOT/'private-evaluation/verdict_3_actual.json').read_text(encoding='utf-8'))
     lines = [LineRevision(f'L{i}',1,t,i*1000,(i+1)*1000) for i,t in enumerate(fixture['lines'])]
     remaining = iter(responses)
     async def handler(request):
@@ -31,7 +31,7 @@ async def main():
         async with httpx.AsyncClient(base_url='http://replay.invalid',transport=httpx.MockTransport(handler)) as client:
             claims, metadata = await intelligence.run(lines,'fixture',client=client,diagnostics=[],mode='recorded_response_replay')
     for i,c in enumerate(claims): c['id']=f'fixture-{i}'
-    expected=json.loads((ROOT/'server/tests/fixtures/verdict_3_expected.json').read_text(encoding='utf-8'))
+    expected=json.loads((ROOT/'private-evaluation/verdict_3_expected.json').read_text(encoding='utf-8'))
     result=score(claims,propose(claims,'fixture'),expected,lines)
     print(json.dumps({'mode':'replay of recorded genuine inference; no new inference','source_run_id':saved['run_id'],'pipeline_metadata':metadata,'metrics':result},indent=2))
 

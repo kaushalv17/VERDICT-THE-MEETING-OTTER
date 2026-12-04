@@ -88,6 +88,11 @@ def test_explicit_transfer_links_source_and_prevents_duplicate_or_stale_review(t
     updated=domain.entities(store)[0]
     assert updated['owner']=='Aman' and updated['personal_acceptance']=='unknown'
     assert updated['history'][1]['event_id']==transfer['id'] and updated['history'][1]['session_id']==other
+    from receipts import search
+    assert any(x['kind']=='commitment' and x['source_id']==item['id'] for x in search.search(store,'task'))
+    with store.db: store.db.execute('UPDATE sessions SET archived=1 WHERE id=?',(other,))
+    assert not any(x['kind']=='commitment' and x['source_id']==item['id'] for x in search.search(store,'task'))
+    with store.db: store.db.execute('UPDATE sessions SET archived=0 WHERE id=?',(other,))
     with pytest.raises(domain.Conflict): domain.link_revision(store,other,transfer['id'],item['id'],1,'Aman','Again')
     with pytest.raises(domain.Conflict): domain.review(store,other,transfer['id'],'reopen','approved',{})
     from receipts.sharing import make_snapshot
@@ -126,6 +131,26 @@ def test_reviewed_decision_supersession_and_immutable_source(tmp_path):
     store.create_version(other,'manual',[{'channel':0,'start_ms':0,'end_ms':1,'text':'Corrected'}])
     assert next(x for x in domain.entities(store) if x['id']==old['id'])['stale']
     assert domain.event_evidence(store,new_event)['citations'][0]['quote']=='We replace MongoDB with PostgreSQL.'
+    store.close()
+
+
+def test_cross_meeting_supersession_retrieval_distinguishes_replaced_record(tmp_path):
+    from receipts import history, answering
+    store=FrameStore(tmp_path/'memory.db')
+    first,_,old_event=decision(store,'Planning','We choose weekly sensor review.')
+    second,_,new_event=decision(store,'Follow up','We replace weekly sensor review with daily sensor review.')
+    records=domain.entities(store)
+    old=next(x for x in records if x['event_id']==old_event)
+    new=next(x for x in records if x['event_id']==new_event)
+    domain.supersede(store,old['id'],new['id'],1,1,'Reviewed replacement')
+    result=history.retrieve(store,'Which sensor review decision was superseded?')
+    materials=answering.source_material(store,result['results'])
+    assert any('Superseded reviewed decision' in x['text'] for x in materials)
+    assert any('Current reviewed record' in x['text'] for x in materials)
+    with store.db: store.db.execute('UPDATE sessions SET archived=1 WHERE id=?',(second,))
+    result=history.retrieve(store,'Which sensor review decision was superseded?')
+    assert all(x.get('session_id')!=second for x in result['results'])
+    assert all(x.get('source_event_id')!=new_event for x in result['results'])
     store.close()
 
 
@@ -169,4 +194,20 @@ def test_supersession_reversal_preserves_audit_and_reopens(tmp_path):
     assert item['history'][1]['state']['status']=='superseded'
     assert item['history'][2]['source_kind']=='manual_correction'
     assert store.db.execute('SELECT action FROM decision_relationship_events ORDER BY rowid').fetchall()==[('confirmed',),('reversed',)]
+    store.close()
+
+
+def test_closure_surfaces_unreviewed_open_items_without_turning_context_into_findings(tmp_path):
+    store=FrameStore(tmp_path/'issues.db');session=store.start('Synthetic meeting',True);store.stop(session)
+    texts=['We are discussing the release.','Is the release date known?','We could postpone the launch.']
+    version=store.create_version(session,'manual',[{'channel':0,'start_ms':i*100,'end_ms':i*100+90,'text':text} for i,text in enumerate(texts)])
+    ids=[r[0] for r in store.db.execute('SELECT id FROM revision_lines WHERE version_id=? ORDER BY t_start_ms',(version,))]
+    claims=[{'kind':kind,'status':'open','text':text,'citations':[{'line_id':ids[i],'start_char':0,'end_char':len(text),'quote':text}]} for i,(kind,text) in enumerate(zip(['context','open_item','proposal'],texts))]
+    with store.db:
+        store.save_canonical_events(session,version,claims)
+        store.db.execute("INSERT INTO notes_jobs VALUES (?,'ready','[]',NULL)",(session,))
+    result=domain.audit(store,session)
+    assert result['state']=='review_required'
+    assert {item['type'] for item in result['issues']}=={'unreviewed_open_issue','unreviewed_proposal'}
+    assert all(item['event_id']!=claims[0]['id'] for item in result['issues'])
     store.close()

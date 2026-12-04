@@ -1,4 +1,4 @@
-﻿"""Conservative proposed entities and explicit, transactional group review.
+"""Conservative proposed entities and explicit, transactional group review.
 
 Model-provided task references are suggestions, never evidence of identity.
 A reviewer must confirm each relationship and each promoted field.
@@ -12,7 +12,7 @@ from . import domain
 
 TASK_EVENTS = {'request','assignment','acceptance','historical_ownership','ownership_proposal',
                'ownership_confirmation','ownership_revision','deadline_revision','deadline_acceptance',
-               'completion','cancellation','rejection'}
+               'completion','reopening','cancellation','rejection'}
 
 
 def _key(value):
@@ -60,6 +60,32 @@ def _literal_deadline(value):
     return re.sub(r'^(?:by|before|due)\s+', '', (value or '').strip(), flags=re.I) or None
 
 
+def _deadline_previous(source, target):
+    """Extract an explicit from/to expression without resolving its calendar meaning."""
+    match=re.search(r'\bfrom\s+([^\n;!?]{1,80}?)\s+to\s+'+re.escape(target)+r'(?=$|[\s,;.!?])',source,re.I)
+    return match.group(1).strip(' ,') if match else None
+
+
+def _field_citations(event, value):
+    """Locate literal field text within validated citations; this is not entailment."""
+    matches=[]
+    for citation in event.get('citations',[]):
+        c=citation if isinstance(citation,dict) else vars(citation)
+        quote=c.get('quote',''); match=re.search(re.escape(value),quote,re.I)
+        if match and isinstance(c.get('start_char'),int):
+            matches.append({**c,'start_char':c['start_char']+match.start(),
+                            'end_char':c['start_char']+match.end(),'quote':match.group()})
+    return matches
+
+
+def _uncertain_lifecycle_source(source):
+    """Recognize a few explicit non-assertions; all other cases still need review."""
+    text = source.strip()
+    return bool(re.match(r'^(?:if|unless|suppose|assuming)\b', text, re.I)
+                or re.search(r'\b(?:did not|didn\'t|do not|don\'t|never|cannot|can\'t|not)\s+(?:assign|agree|agreed|complete|finish|change|accept|accepted|move)\b', text, re.I)
+                or (len(text) > 1 and text[0] in '"“' and text[-1] in '"”'))
+
+
 def _action_family(claim):
     text=(_source(claim)+' '+(claim.get('text') or '')).casefold()
     if re.search(r'\b(?:test|testing|tests|verify|verification)\b',text): return 'test'
@@ -88,11 +114,16 @@ def reduce_lifecycle(events):
     def record(field,value,event,kind):
         entry={'value':value,'event_id':event['id'],'type':kind,'citations':event['citations']}
         state[field+'_history'].append(entry)
-        state['field_support'][field]={'status':'source_present_review_required','event_ids':[event['id']]}
+        state['field_support'][field]={'status':'source_present_review_required','event_ids':[event['id']],
+                                       'literal_citations':_field_citations(event,value)}
     for event in events:
         kind=_event_type(event); eid=event['id']; source=_source(event)
         owner=event.get('owner'); previous=event.get('previous_owner'); deadline=_literal_deadline(event.get('deadline'))
         transition={'event_id':eid,'type':kind,'citations':event['citations'],'state':'observed'}
+        if _uncertain_lifecycle_source(source) or (kind=='deadline_acceptance' and re.search(r'\b(?:disagree|decline|reject)\b',source,re.I)):
+            transition['state']='unresolved_non_assertion'
+            state['transitions'].append(transition)
+            continue
         if kind in ('request','assignment'):
             if owner:
                 if state['owner'] and state['owner'].casefold()!=owner.casefold():
@@ -115,7 +146,12 @@ def reduce_lifecycle(events):
             if not owner:
                 target=re.search(r'\bto\s+([A-Z][\w-]+)\b',source)
                 if target: owner=target.group(1)
-            state['pending_ownership']={'value':owner,'event_id':eid,'citations':event['citations']}; transition['state']='proposed'
+            pending_owner=state['pending_ownership']
+            if pending_owner and pending_owner['value'] and owner and pending_owner['value'].casefold()!=owner.casefold():
+                state['conflicts'].append({'type':'conflicting_ownership_proposals','event_id':eid,'value':owner})
+                transition['state']='unresolved'
+            else:
+                state['pending_ownership']={'value':owner,'event_id':eid,'citations':event['citations']}; transition['state']='proposed'
         elif kind=='ownership_confirmation' and owner:
             pending_owner=state['pending_ownership']
             if pending_owner and pending_owner['value'] and pending_owner['value'].casefold()!=owner.casefold():
@@ -128,13 +164,24 @@ def reduce_lifecycle(events):
                 record('owner',owner,event,kind); state['pending_ownership']=None; transition['state']='confirmed'
         elif kind=='deadline_revision' and deadline:
             # An explicitly stated from/to relationship is retained as evidence.
-            match=re.search(r'\bfrom\s+([\w-]+)\s+to\s+([\w-]+)',source,re.I)
-            if match and state['deadline'] and match.group(1).casefold()!=state['deadline'].casefold():
+            previous_deadline=_deadline_previous(source,deadline)
+            match=None if previous_deadline else re.search(r'\bfrom\s+([\w-]+)\s+to\s+([\w-]+)',source,re.I)
+            if match and match.group(2).casefold()!=deadline.casefold():
+                state['conflicts'].append({'type':'deadline_revision_target_mismatch','event_id':eid,'value':deadline})
+                transition['state']='unresolved'
+            elif (previous_deadline or match) and state['deadline'] and (previous_deadline or match.group(1)).casefold()!=state['deadline'].casefold():
                 state['conflicts'].append({'type':'conflicting_deadline_revision','event_id':eid,'value':deadline})
+                transition['state']='unresolved'
             else:
-                if match and not state['deadline']:
-                    state['deadline']=match.group(1); state['original_deadline']=match.group(1)
-                    record('deadline',match.group(1),event,'previous_deadline')
+                if (previous_deadline or match) and not state['deadline']:
+                    old=previous_deadline or match.group(1)
+                    state['deadline']=old; state['original_deadline']=old
+                    record('deadline',old,event,'previous_deadline')
+                if state['pending_deadline'] and state['pending_deadline']['value'].casefold()!=deadline.casefold():
+                    state['conflicts'].append({'type':'conflicting_deadline_proposals','event_id':eid,'value':deadline})
+                    transition['state']='unresolved'
+                    state['transitions'].append(transition)
+                    continue
                 state['pending_deadline']={'value':deadline,'event_id':eid,'citations':event['citations']}; transition['state']='proposed'
                 if re.match(r'^\s*(?:move|change|reschedule)\b',source,re.I) and not re.search(r'\b(?:if|might|could|suggest|propose)\b',source,re.I):
                     state['deadline']=deadline; record('deadline',deadline,event,kind)
@@ -142,21 +189,56 @@ def reduce_lifecycle(events):
         elif kind=='deadline_acceptance':
             state['acceptance_evidence'].append(eid)
             pending=state['pending_deadline']
-            if pending and (not deadline or pending['value'].casefold()==deadline.casefold()):
+            stated=re.search(r'\b(?:by|before|until)\s+([\w-]+)',source,re.I)
+            accepted=deadline
+            unresolved_phrase=False
+            if not accepted and stated and pending:
+                if re.search(r'\b(?:by|before|until)\s+'+re.escape(pending['value'])+r'(?=\W|$)',source,re.I):
+                    accepted=pending['value']
+                elif len(pending['value'].split())==1:
+                    accepted=stated.group(1)
+                else:
+                    unresolved_phrase=True
+            if pending and unresolved_phrase:
+                state['conflicts'].append({'type':'ambiguous_deadline_acceptance','event_id':eid,'value':None})
+                transition['state']='unresolved'
+            elif pending and accepted and pending['value'].casefold()!=accepted.casefold():
+                state['conflicts'].append({'type':'conflicting_deadline_acceptance','event_id':eid,'value':accepted})
+                transition['state']='unresolved'
+            elif pending and (accepted or re.search(r'\b(?:agree(?:d)?|accept(?:ed)?|yes|confirmed|sounds good)\b',source,re.I)):
                 state['deadline']=pending['value']; record('deadline',pending['value'],event,kind)
                 state['field_support']['deadline']['event_ids']=[pending['event_id'],eid]
                 state['pending_deadline']=None; transition['state']='confirmed'
+            elif pending:
+                transition['state']='unresolved'
         elif kind=='acceptance': state['acceptance_evidence'].append(eid)
         elif kind=='rejection':
             if state['pending_ownership'] and not state['pending_deadline']: state['pending_ownership']=None; transition['state']='rejected'
             elif state['pending_deadline'] and not state['pending_ownership']: state['pending_deadline']=None; transition['state']='rejected'
+            elif state['pending_ownership'] and state['pending_deadline']:
+                # Only an explicit field reference disambiguates a rejection when
+                # both changes are pending. Generic 'no' must leave both intact.
+                owner_ref=bool(re.search(r'\b(?:owner|ownership|transfer|assignee)\b', source, re.I))
+                deadline_ref=bool(re.search(r'\b(?:deadline|due date|due time)\b', source, re.I))
+                if owner_ref and not deadline_ref:
+                    state['pending_ownership']=None; transition['state']='rejected'
+                elif deadline_ref and not owner_ref:
+                    state['pending_deadline']=None; transition['state']='rejected'
+                else: transition['state']='unresolved'
             else: transition['state']='unresolved'
         elif kind=='completion': state['status']='completed'
+        elif kind=='reopening':
+            if state['status']=='completed':
+                state['status']='assigned' if state['owner'] else 'unassigned'
+                transition['state']='reopened_review_required'
+            else:
+                transition['state']='unresolved'
         elif kind=='cancellation': state['status']='cancelled'
         state['transitions'].append(transition)
     state['field_support'].update({'event_type':{'status':'heuristic_review_required'},
         'task_identity':{'status':'suggested_review_required'}, 'speaker_identity':{'status':'unverified'},
-        'citation':{'status':'source_reference_only'}, 'human_review':{'status':'pending'}})
+        'citation':{'status':'source_reference_only'}, 'lifecycle_transition':{'status':'suggested_review_required'},
+        'personal_acceptance':{'status':'unknown'}, 'human_review':{'status':'pending'}})
     if state['original_deadline']:
         state['field_support']['previous_deadline']={'status':'source_present_review_required','event_ids':[state['deadline_history'][0]['event_id']]}
     return state
@@ -175,6 +257,8 @@ def propose(claims, version):
             options=by_key.get(key,[])
             family=_action_family(claim) if event in ('request','assignment','ownership_confirmation','historical_ownership') else None
             eligible=[g for g in options if not family or not g.get('_action_family') or family==g['_action_family']]
+            if event in ('request','assignment') and claim.get('owner'):
+                eligible=[g for g in eligible if not any(_event_type(e) in ('request','assignment') and e.get('owner') and e['owner'].casefold()!=claim['owner'].casefold() for e in g['events'])]
             if len(eligible)==1: group=eligible[0]
         # Match lifecycle references to an existing concrete object only when
         # there is exactly one compatible candidate. The link stays reviewable.
@@ -188,6 +272,16 @@ def propose(claims, version):
                 if len(words)>=2 and len(anchor)>=2 and (words <= anchor or anchor <= words) and (not family or not candidate.get('_action_family') or family==candidate['_action_family']):
                     candidates.append(candidate)
             if len(candidates)==1: group=candidates[0]
+        if group is None and event=='deadline_acceptance' and not _object_words(ref) and re.search(r'\b(?:the|this|that)\s+new\s+deadline\b',_source(claim),re.I):
+            stated=re.search(r'\b(?:by|before|until)\s+([\w-]+)',_source(claim),re.I)
+            value=_literal_deadline(claim.get('deadline')) or (stated.group(1) if stated else None)
+            pending=[]
+            for candidate in groups:
+                if candidate['kind']!='commitment': continue
+                proposed=reduce_lifecycle(candidate['events']).get('pending_deadline')
+                if proposed and value and proposed['value'].casefold()==value.casefold(): pending.append(candidate)
+            anchors=[g for g in groups if g['kind']=='commitment' and any(_event_type(e) in ('request','assignment','ownership_confirmation') for e in g['events'])]
+            if len(pending)==1 and anchors and anchors[-1] is pending[0]: group=pending[0]
         # A single generic reference is insufficient by itself. A historical
         # event and confirmation must share concrete task words; an intervening
         # pronominal proposal is attached only as a reviewable relationship.
@@ -203,6 +297,9 @@ def propose(claims, version):
             group={'version_id':version,'kind':'decision' if event=='decision' else 'commitment',
                    'text':_display_text(claim,ref),'task_reference':ref,'normalized_task_identity':key,
                    'events':[],'uncertainties':['Interpretations and relationships require human review.']}
+            if event in ('deadline_revision','deadline_acceptance','ownership_proposal','ownership_confirmation','completion','reopening','rejection'):
+                group['unresolved_relationship']=True
+                group['uncertainties'].append('Relationship to a responsibility is unresolved; inspect evidence before linking.')
             groups.append(group)
             if key:
                 group['_action_family']=_action_family(claim) if event in ('request','assignment','ownership_confirmation','historical_ownership') else None
@@ -215,15 +312,19 @@ def propose(claims, version):
         if key and group not in by_key.get(key,[]):
             by_key.setdefault(key,[]).append(group)
         group['events'].append(claim)
-    groups=[g for g in groups if g['kind']=='decision' or any(_event_type(c) in ('request','assignment','ownership_confirmation','ownership_revision') for c in g['events'])]
+    groups=[g for g in groups if g['kind']=='decision' or any(_event_type(c) in ('request','assignment','ownership_confirmation','ownership_revision','deadline_revision','deadline_acceptance','ownership_proposal','completion','reopening','rejection') for c in g['events'])]
     for group in groups:
+        if any(_event_type(c) in ('request','assignment') for c in group['events']): group.pop('unresolved_relationship',None)
         group.pop('_anchor_words',None)
         group.pop('_action_family',None)
         group.pop('_object_words',None)
-        if group['kind']=='commitment': group.update(reduce_lifecycle(group['events']))
+        if group['kind']=='commitment':
+            group.update(reduce_lifecycle(group['events']))
+            if group.get('unresolved_relationship') and not any(_event_type(c) in ('request','assignment') for c in group['events']):
+                group.update({'owner':None,'deadline':None,'status':'unassigned'})
         else:
             group.update({'owner':None,'deadline':None,'owner_history':[],'deadline_history':[], 'personal_acceptance':None,
-                          'status':'confirmed' if group['events'][0].get('status')=='accepted' else 'proposed'})
+                          'status':'confirmed' if group['events'][0].get('status')=='accepted' and not _uncertain_lifecycle_source(_source(group['events'][0])) else 'proposed'})
         # Stable while related events are added; changing the anchor still requires refresh.
         group['id']=hashlib.sha256((version+':'+group['kind']+':'+group['events'][0]['id']).encode()).hexdigest()
         group['review_state']='unreviewed' if any(c.get('human_review_status','unreviewed')=='unreviewed' for c in group['events']) else 'reviewed'
@@ -253,6 +354,8 @@ def review_group(store, session, version, group_id, selected_ids, rejected_ids, 
         claims=store.canonical_events(session,version)
         group=next((g for g in propose(claims,version) if g['id']==group_id),None)
         if not group: raise domain.Conflict('Proposal changed; refresh and review again.')
+        if group.get('unresolved_relationship') and not any(_event_type(e) in ('request','assignment') for e in group['events']):
+            raise domain.Conflict('This relationship is unresolved; link evidence to an existing record or reject it.')
         available={c['id']:c for c in group['events']}
         if not set(selected_ids + rejected_ids) <= set(available): raise domain.Conflict('Event is outside the proposal.')
         if any(c.get('human_review_status') == 'approved' for c in available.values()):

@@ -31,3 +31,18 @@ bench/results/
 *.pem
 *.key
 
+
+# Local-only, consent-sensitive evaluation inputs (never commit).
+private-evaluation/
+
+# Local browser inspection profiles can contain session credentials.
+.edge-inspect/
+
+# Local browser testing artifacts
+/companion-fixture-*.png
+/landing-*.png
+/workspace-overview.png
+/.companion-qa/
+/.edge-preview/
+/.edge-mobile/
+/.edge-demo/

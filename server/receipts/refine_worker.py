@@ -63,6 +63,9 @@ def run(db_path: Path, session: str, model: Path):
     engine = WhisperModel(str(model), device=backend, compute_type='int8_float16' if backend == 'cuda' else 'int8', local_files_only=True, cpu_threads=2)
     store = FrameStore(db_path)
     try:
+        language_row=store.db.execute('SELECT selected,detected_json FROM speech_languages WHERE session_id=?',(session,)).fetchone()
+        selected=language_row[0] if language_row else 'en'
+        detected=json.loads(language_row[1]) if language_row else {}
         channels = [r[0] for r in store.db.execute('SELECT DISTINCT channel FROM frames WHERE session_id=? ORDER BY channel', (session,))]
         lines = []
         with tempfile.TemporaryDirectory(prefix='verdict-refine-') as temp:
@@ -72,12 +75,17 @@ def run(db_path: Path, session: str, model: Path):
                 with path.open('wb') as out:
                     for chunk in wav_chunks(db_path, session, channel, total):
                         out.write(chunk)
-                segments, _ = engine.transcribe(str(path), language='en', beam_size=3, vad_filter=False, condition_on_previous_text=True)
+                segments, info = engine.transcribe(str(path), language=None if selected=='auto' else selected, beam_size=3, vad_filter=False, condition_on_previous_text=True)
+                if selected=='auto' and getattr(info,'language',None):
+                    detected[str(channel)]={'language':info.language,'probability':getattr(info,'language_probability',None),'source':'refinement'}
                 for segment in segments:
                     if segment.text.strip():
                         lines.append({'channel': channel, 'start_ms': round(segment.start * 1000), 'end_ms': round(segment.end * 1000), 'text': segment.text.strip()})
         if not lines:
             raise RuntimeError('Refinement returned no speech; the live transcript is retained.')
+        if language_row and selected=='auto':
+            with store.db:
+                store.db.execute('UPDATE speech_languages SET detected_json=? WHERE session_id=?',(json.dumps(detected),session))
         return sorted(lines, key=lambda x: (x['start_ms'], x['channel']))
     finally:
         store.close()

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS telemetry_samples (
 );
 CREATE INDEX IF NOT EXISTS telemetry_by_metric ON telemetry_samples(metric,id);
 '''
-ALLOWED={'journal_ms','ack_round_trip_ms','audio_position_to_paint_opportunity_ms','worker_queue_ms','whisper_decode_ms','whisper_decode_rtf'}
+ALLOWED={'journal_ms','ack_round_trip_ms','audio_position_to_paint_opportunity_ms','partial_audio_position_to_paint_ms','final_audio_position_to_paint_ms','browser_receive_to_paint_opportunity_ms','worker_queue_ms','whisper_decode_ms','whisper_decode_rtf'}
 
 
 def record(db,session,metric,value):
@@ -18,10 +18,10 @@ def record(db,session,metric,value):
     db.execute('DELETE FROM telemetry_samples WHERE id NOT IN (SELECT id FROM telemetry_samples ORDER BY id DESC LIMIT 5000)')
 
 
-def aggregates(db):
+def aggregates(db, session=None):
     result={}
     for metric in sorted(ALLOWED):
-        values=sorted(row[0] for row in db.execute('SELECT value FROM telemetry_samples WHERE metric=? ORDER BY id DESC LIMIT 1000',(metric,)))
+        values=sorted(row[0] for row in db.execute('SELECT value FROM telemetry_samples WHERE metric=? AND (? IS NULL OR session_id=?) ORDER BY id DESC LIMIT 1000',(metric,session,session)))
         if not values:
             result[metric]=None;continue
         n=len(values); median=(values[(n-1)//2]+values[n//2])/2

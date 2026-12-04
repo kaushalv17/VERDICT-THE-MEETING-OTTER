@@ -20,8 +20,9 @@ async def run(lines, version, *, client, diagnostics, mode='fresh_inference', ex
     started=time.monotonic()
     input_fingerprint=fingerprint(lines)
     claims=[]; seen=set()
+    selected_extractor=extractor or (ollama_notes.extract if mode=='recorded_response_replay' else ollama_notes.extract_v2)
     for window in (window_builder or ollama_notes.assemble_windows)(lines):
-        for claim in await (extractor or ollama_notes.extract)(window,client=client,diagnostics=diagnostics):
+        for claim in await selected_extractor(window,client=client,diagnostics=diagnostics):
             claim['citation']=_plain(claim['citation'])
             claim['citations']=[_plain(c) for c in claim['citations']]
             key=(claim['kind'],claim['text'].casefold().strip(),tuple((c['line_id'],c['start_char'],c['end_char']) for c in claim['citations']))
@@ -31,8 +32,11 @@ async def run(lines, version, *, client, diagnostics, mode='fresh_inference', ex
     claims.sort(key=lambda c:min(((order.get(x['line_id'],len(lines)),x['start_char']) for x in c['citations']),default=(len(lines),0)))
     calls=[d for d in diagnostics if d.get('raw_response') is not None]
     def digest(value): return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    for record in calls:
+        record['request_fingerprint'] = digest({'model':record.get('model'), 'prompt':record.get('prompt'), 'schema':record.get('schema'), 'options':record.get('options')})
+        record['extraction_contract'] = 'reopening-2+coverage-2' if selected_extractor is ollama_notes.extract_v2 else 'legacy-or-custom'
     metadata={'run_id':uuid.uuid4().hex,'version_id':version,'input_fingerprint':input_fingerprint,
-              'pipeline_version':PIPELINE_VERSION,'execution_mode':mode,'model':calls[0].get('model') if calls else None,
+              'pipeline_version':PIPELINE_VERSION,'extraction_contract': 'reopening-2+coverage-2' if selected_extractor is ollama_notes.extract_v2 else 'legacy-or-custom', 'execution_mode':mode,'model':calls[0].get('model') if calls else None,
               'generation_options':[d.get('options') for d in calls],
               'prompt_fingerprints':[digest(d.get('prompt')) for d in calls],
               'schema_fingerprints':[digest(d.get('schema')) for d in calls],

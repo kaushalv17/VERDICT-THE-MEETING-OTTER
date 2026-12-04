@@ -8,5 +8,5 @@ export function useRecording(onCompleted:(id:string)=>void,onActive:(active:bool
  const active=['requesting','connecting','initializing','recording','degraded','stopping','saving'].includes(snapshot.phase);
  useEffect(()=>{activeRef.current(active);const warn=(e:BeforeUnloadEvent)=>{if(active){e.preventDefault();e.returnValue=''}};window.addEventListener('beforeunload',warn);return()=>{window.removeEventListener('beforeunload',warn);activeRef.current(false)}},[active]);
  useEffect(()=>()=>client.current?.dispose(),[]);
- return {snapshot,active,start:(settings:Settings)=>client.current?.start(settings),stop:()=>client.current?.stop()};
+ return {snapshot,active,start:(settings:Settings)=>client.current?.start(settings),stop:()=>client.current?.stop(),highlight:()=>client.current?.highlight()};
 }

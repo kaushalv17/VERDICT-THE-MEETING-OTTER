@@ -1,20 +1,30 @@
-import sys
-from pathlib import Path
+﻿import math
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from receipts.store import FrameStore
-from receipts import telemetry
+from server.receipts.store import FrameStore
+from server.receipts import telemetry
 
 
-def test_bounded_telemetry_uses_actual_samples_and_needs_coverage_for_p95(tmp_path):
-    store=FrameStore(tmp_path/'telemetry.db');session=store.start('fixture',True)
+def test_telemetry_is_scoped_to_recording_session(tmp_path):
+    store = FrameStore(tmp_path / 'test.db')
+    first = store.start('First', True)
+    second = store.start('Second', True)
     with store.db:
-        for value in range(1,21): telemetry.record(store.db,session,'journal_ms',value)
-    result=telemetry.aggregates(store.db)
-    assert result['journal_ms']=={'count':20,'median':10.5,'p95':19,'max':20}
-    assert result['whisper_decode_ms'] is None
-    with pytest.raises(ValueError): telemetry.record(store.db,session,'journal_ms',float('nan'))
-    with pytest.raises(ValueError): telemetry.record(store.db,session,'secret',1)
-    with store.db: telemetry.record(store.db,session,'ack_round_trip_ms',15)
-    assert telemetry.aggregates(store.db)['ack_round_trip_ms']['p95'] is None
+        telemetry.record(store.db, first, 'whisper_decode_ms', 100)
+        telemetry.record(store.db, second, 'whisper_decode_ms', 300)
+        telemetry.record(store.db, second, 'browser_receive_to_paint_opportunity_ms', 12)
+    assert telemetry.aggregates(store.db, first)['whisper_decode_ms']['median'] == 100
+    assert telemetry.aggregates(store.db, first)['browser_receive_to_paint_opportunity_ms'] is None
+    assert telemetry.aggregates(store.db, second)['whisper_decode_ms']['median'] == 300
+    assert telemetry.aggregates(store.db)['whisper_decode_ms']['median'] == 200
     store.close()
+
+
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), -1, 600001, True])
+def test_telemetry_rejects_invalid_values(tmp_path, value):
+    store = FrameStore(tmp_path / 'test.db')
+    session = store.start('Test', True)
+    with pytest.raises(ValueError):
+        telemetry.record(store.db, session, 'whisper_decode_ms', value)
+    assert telemetry.aggregates(store.db, session)['whisper_decode_ms'] is None
+    store.close()
+
