@@ -155,3 +155,39 @@ def test_catchup_orders_cross_channel_events_by_capture_timeline(scenario):
     result=client.post('/companion/questions',headers=participant,json={'question':'Catch me up','period':'before_entry'})
     assert result.status_code==200
     assert [s['quote'] for s in result.json()['sources']]==['The team chose a local venue.','Earlier microphone speech.','Later tab speech.']
+
+
+def test_context_stitching_respects_channel_scope_and_relevance(scenario):
+    client,path,sid=scenario
+    store=FrameStore(path/'receipts.db')
+    store.add_line(sid,{'channel':0,'t_start_ms':1100,'t_end_ms':1300,'text':'We chose PostgreSQL as'})
+    store.add_line(sid,{'channel':0,'t_start_ms':1300,'t_end_ms':1500,'text':'the primary database instead of MongoDB.'})
+    store.add_line(sid,{'channel':1,'t_start_ms':1300,'t_end_ms':1500,'text':'Unrelated deadline discussion.'})
+    store.close()
+    a=redeem(client,invite(path,sid,'A'),'A')
+    answer=client.post('/companion/questions',headers=a,json={'question':'Which database did we choose?'}).json()
+    assert [s['quote'] for s in answer['sources']]==['We chose PostgreSQL as','the primary database instead of MongoDB.']
+
+
+def test_followup_retrieves_only_own_prior_question(scenario):
+    client,path,sid=scenario
+    store=FrameStore(path/'receipts.db')
+    store.add_line(sid,{'channel':0,'t_start_ms':100,'t_end_ms':200,'text':'The authentication API is due Monday.'})
+    store.close()
+    a=redeem(client,invite(path,sid,'A'),'A'); b=redeem(client,invite(path,sid,'B'),'B')
+    client.post('/companion/questions',headers=a,json={'question':'Who owns authentication API?'})
+    own=client.post('/companion/questions',headers=a,json={'question':'And what about that?'}).json()
+    other=client.post('/companion/questions',headers=b,json={'question':'And what about that?'}).json()
+    assert any('authentication API' in source['quote'] for source in own['sources'])
+    assert all('authentication API' not in source['quote'] for source in other['sources'])
+
+
+def test_stitching_does_not_cross_entry_boundary(scenario):
+    client,path,sid=scenario
+    store=FrameStore(path/'receipts.db')
+    store.add_line(sid,{'channel':0,'t_start_ms':800,'t_end_ms':950,'text':'A confidential earlier fragment'})
+    store.add_line(sid,{'channel':0,'t_start_ms':1050,'t_end_ms':1200,'text':'database decision is pending.'})
+    store.close()
+    participant=redeem(client,invite(path,sid,'Restricted','from_entry'),'Restricted')
+    result=client.post('/companion/questions',headers=participant,json={'question':'database decision'}).json()
+    assert [s['quote'] for s in result['sources']]==['database decision is pending.']

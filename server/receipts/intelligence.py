@@ -28,6 +28,9 @@ async def run(lines, version, *, client, diagnostics, mode='fresh_inference', ex
             key=(claim['kind'],claim['text'].casefold().strip(),tuple((c['line_id'],c['start_char'],c['end_char']) for c in claim['citations']))
             if key not in seen: claims.append(claim); seen.add(key)
     claims=ollama_notes.reconcile(claims,diagnostics)
+    if not claims:
+        diagnostics.append({'stage':'extraction_outcome', 'outcome':'no_citation_valid_candidates',
+                            'reason':'No citation-valid candidates remained. Inspect model responses and validation diagnostics; this does not establish that the meeting lacked actionable content.'})
     order={line.line_id:i for i,line in enumerate(lines)}
     claims.sort(key=lambda c:min(((order.get(x['line_id'],len(lines)),x['start_char']) for x in c['citations']),default=(len(lines),0)))
     calls=[d for d in diagnostics if d.get('raw_response') is not None]

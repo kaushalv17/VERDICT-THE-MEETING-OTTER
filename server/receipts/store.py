@@ -46,6 +46,9 @@ class FrameStore:
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id), selected TEXT NOT NULL,
                 detected_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS speech_vocabulary (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id), vocabulary TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS meeting_highlights (
                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 capture_ms INTEGER NOT NULL CHECK(capture_ms >= 0),
@@ -110,6 +113,8 @@ class FrameStore:
             );
         """)
         self.db.executescript(DOMAIN_SCHEMA)
+        if 'speaker' not in {row[1] for row in self.db.execute('PRAGMA table_info(lines)')}:
+            with self.db: self.db.execute('ALTER TABLE lines ADD COLUMN speaker TEXT')
         relationship_columns = {row[1] for row in self.db.execute('PRAGMA table_info(decision_relationships)')}
         if 'status' not in relationship_columns:
             with self.db:
@@ -165,6 +170,14 @@ class FrameStore:
             claim = json.loads(payload)
             claim['human_review_status'] = state
             result.append(claim)
+        # Upserts retain SQLite rowid from older runs, so rowid cannot express
+        # event chronology. Order by immutable cited transcript positions.
+        positions={row[0]: (row[1], row[2]) for row in self.db.execute(
+            'SELECT id,t_start_ms,rowid FROM revision_lines WHERE version_id=?',(version,))}
+        def evidence_order(claim):
+            return min(((positions.get(c.get('line_id'),(float('inf'),float('inf'))),c.get('start_char',0))
+                        for c in claim.get('citations',[])),default=((float('inf'),float('inf')),0))
+        result.sort(key=evidence_order)
         return result
 
     def create_version(self, session: str, source: str, lines: list[dict], *, expected_selection=_UNSPECIFIED, speaker_mapping=None) -> str:
@@ -194,10 +207,10 @@ class FrameStore:
         selected = self.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?', (session,)).fetchone()
         if selected:
             return selected[0]
-        rows = self.db.execute('SELECT channel,t_start_ms,t_end_ms,text FROM lines WHERE session_id=? ORDER BY t_start_ms,id', (session,)).fetchall()
+        rows = self.db.execute('SELECT channel,t_start_ms,t_end_ms,text,speaker FROM lines WHERE session_id=? ORDER BY t_start_ms,id', (session,)).fetchall()
         if not rows:
             return None
-        return self.create_version(session, 'live', [dict(channel=r[0], start_ms=r[1], end_ms=r[2], text=r[3]) for r in rows])
+        return self.create_version(session, 'live', [dict(channel=r[0], start_ms=r[1], end_ms=r[2], text=r[3], speaker=r[4]) for r in rows])
 
     def start(self, title: str, consent: bool) -> str:
         if not consent:
@@ -257,8 +270,8 @@ class FrameStore:
     def add_line(self, session: str, event: dict) -> int:
         with self.db:
             cursor = self.db.execute(
-                'INSERT INTO lines(session_id,channel,t_start_ms,t_end_ms,text) VALUES (?,?,?,?,?)',
-                (session, event['channel'], event['t_start_ms'], event['t_end_ms'], event['text']))
+                'INSERT INTO lines(session_id,channel,t_start_ms,t_end_ms,text,speaker) VALUES (?,?,?,?,?,?)',
+                (session, event['channel'], event['t_start_ms'], event['t_end_ms'], event['text'],event.get('speaker')))
             return cursor.lastrowid
 
     def close(self) -> None:

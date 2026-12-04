@@ -99,14 +99,43 @@ def answer(db,p,question,period='so_far'):
         floor=max(floor,latest-300000)
     upper=p['entry_ms'] if period=='before_entry' else 8*3600*1000
     rows=db.execute('SELECT id,channel,t_start_ms,t_end_ms,text FROM lines WHERE session_id=? AND t_start_ms>=? AND t_end_ms<=? ORDER BY t_start_ms DESC,id DESC LIMIT 500',(p['session_id'],floor,upper)).fetchall()
-    words=[x for x in re.findall(r'\w+',question.casefold()) if len(x)>3 and x not in {'what','when','where','have','happened','meeting','catch','before','after','about','decisions','responsibilities','please','sofar'}][:8]
-    catch=bool(re.search(r'catch|happened|so far|before i|recent',question,re.I))
+    # A short follow-up can use only this participant's previous question as a
+    # retrieval hint. The current request still controls the authorized range.
+    retrieval_question=question
+    if re.match(r'^\s*(?:and|what about|when is it|who is it|why|when)\b', question, re.I):
+        previous=db.execute('SELECT question FROM companion_questions WHERE participant_id=? AND session_id=? ORDER BY created DESC LIMIT 1',(p['id'],p['session_id'])).fetchone()
+        if previous: retrieval_question+=' '+previous['question']
+    stop={'what','when','where','which','have','happened','meeting','catch','before','after','about','decisions','responsibilities','please','sofar','that','does','did','were','will','latest','handle','decide','decided'}
+    words=set(x for x in re.findall(r'\w+',retrieval_question.casefold()) if len(x)>2 and x not in stop)
+    catch=bool(re.search(r'catch|happened|before i',question,re.I))
     intent=None
     if re.search(r'\b(?:decision|decide|chosen|chose)',question,re.I): intent=r'\b(?:decid\w*|agree\w*|cho(?:se|sen)|select\w*)\b'
     elif re.search(r'\b(?:responsibilit|commitment|assignment|task)',question,re.I): intent=r'\b(?:will|shall|assign\w*|responsib\w*|deliver\w*)\b'
     elif re.search(r'\b(?:deadline|due date)',question,re.I): intent=r'\b(?:deadline|due|before|by)\b'
     elif re.search(r'\b(?:unresolved|open questions|clarif)',question,re.I): intent=r'\b(?:unresolved|pending|unclear|question|clarif\w*)\b'
-    picked=list(rows[:8]) if catch else [r for r in rows if any(w in r['text'].casefold() for w in words) or (intent and re.search(intent,r['text'],re.I))][:8]
+    if catch:
+        picked=list(rows[:8])
+    else:
+        def relevance(row):
+            text=row['text'].casefold()
+            matches=sum(1 for word in words if re.search(r'\b'+re.escape(word)+r'\b',text))
+            return matches*4+(1 if intent and re.search(intent,text,re.I) else 0)
+        ranked=sorted(rows,key=lambda row:(relevance(row),row['t_start_ms']),reverse=True)
+        best=relevance(ranked[0]) if ranked else 0
+        picked=[r for r in ranked if relevance(r)>0 and (best<4 or relevance(r)>=4)][:5]
+        # Only stitch immediately adjacent same-channel fragments, within the
+        # already authorized query result and a bounded time gap.
+        chronological=sorted(rows,key=lambda row:(row['t_start_ms'],row['id']))
+        by_channel={}
+        for row in chronological: by_channel.setdefault(row['channel'],[]).append(row)
+        selected={r['id']:r for r in picked}
+        for row in list(picked):
+            channel=by_channel[row['channel']]; index=next(i for i,r in enumerate(channel) if r['id']==row['id'])
+            if index and not re.search(r'[.!?][\"\']?\s*$',channel[index-1]['text']) and row['t_start_ms']-channel[index-1]['t_end_ms']<=3000:
+                selected[channel[index-1]['id']]=channel[index-1]
+            if index+1<len(channel) and not re.search(r'[.!?][\"\']?\s*$',row['text']) and channel[index+1]['t_start_ms']-row['t_end_ms']<=3000:
+                selected[channel[index+1]['id']]=channel[index+1]
+        picked=list(selected.values())[:10]
     personal=bool(re.search(r'\bmy\s+(?:responsibilities|tasks|commitments|assignments)\b',question,re.I))
     if personal: picked=[]
     picked.sort(key=lambda r:(r['t_start_ms'],r['id']))

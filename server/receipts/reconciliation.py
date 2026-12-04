@@ -183,7 +183,7 @@ def reduce_lifecycle(events):
                     state['transitions'].append(transition)
                     continue
                 state['pending_deadline']={'value':deadline,'event_id':eid,'citations':event['citations']}; transition['state']='proposed'
-                if re.match(r'^\s*(?:move|change|reschedule)\b',source,re.I) and not re.search(r'\b(?:if|might|could|suggest|propose)\b',source,re.I):
+                if (re.match(r'^\s*(?:move|change|reschedule)\b',source,re.I) or re.search(r'\b(?:agreed|decided)\s+to\s+(?:move|change|shift|reschedule)\b',source,re.I)) and not re.search(r'\b(?:if|might|could|suggest|propose|reject|decline)\w*\b',source,re.I):
                     state['deadline']=deadline; record('deadline',deadline,event,kind)
                     state['pending_deadline']=None; transition['state']='direct_instruction_review_required'
         elif kind=='deadline_acceptance':

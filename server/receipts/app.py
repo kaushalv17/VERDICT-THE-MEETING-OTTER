@@ -30,6 +30,7 @@ from .meeting_bot.providers import validate_target
 from pydantic import BaseModel, Field
 from .asr_worker import ASRWorker
 from .live_whisper import WhisperProcessWorker
+from .deepgram_asr import DeepgramWorker, keyterms, translate
 from .playback import audio_length, wav_chunks, slice_chunks
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,6 +92,11 @@ async def bootstrap():
     # only by the read-only audio endpoint and only for same-origin browser fetches.
     response.set_cookie('verdict_audio', TOKEN, httponly=True, samesite='strict', path='/api/sessions/')
     return response
+
+@app.get('/api/speech-status')
+async def speech_status(request: Request):
+    require_admin(request)
+    return {'deepgram_configured': bool(os.environ.get('DEEPGRAM_API_KEY', '').strip()), 'model':'nova-3'}
 
 
 @app.get('/')
@@ -305,6 +311,55 @@ class SummaryEdit(BaseModel):
     expected_revision: int = Field(ge=1)
     text: str = Field(min_length=1, max_length=20000)
     approve: bool = False
+
+
+class CloudRefinementRequest(BaseModel):
+    consent: bool = False
+    version_id: str
+
+
+@app.post('/api/sessions/{session_id}/deepgram-refine')
+async def deepgram_refine(session_id: str, body: CloudRefinementRequest, request: Request):
+    require_admin(request)
+    if not body.consent: raise HTTPException(403,'Explicit consent to send this saved audio and vocabulary to Deepgram is required.')
+    key=os.environ.get('DEEPGRAM_API_KEY','').strip()
+    if not key: raise HTTPException(503,'Deepgram is not configured.')
+    if recording_active or notes_lock.locked() or scheduled_sessions or (active_worker and active_worker.thread.is_alive()):
+        raise HTTPException(409,'Wait for recording and processing to finish.')
+    scheduled_sessions.add(session_id)
+    store=FrameStore(DATA/'receipts.db')
+    try:
+        row=store.db.execute('SELECT state FROM sessions WHERE id=?',(session_id,)).fetchone()
+        selected=store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(session_id,)).fetchone()
+        if not row or row[0]!='stopped' or not selected or selected[0]!=body.version_id: raise HTTPException(409,'Meeting or selected revision changed; refresh first.')
+        lang=store.db.execute('SELECT selected FROM speech_languages WHERE session_id=?',(session_id,)).fetchone()
+        language=lang[0] if lang else 'en'
+        if language not in ('en','en-IN','multi'): raise HTTPException(400,'Cloud refinement currently supports English or multilingual mode.')
+        vocabulary=store.db.execute('SELECT vocabulary FROM speech_vocabulary WHERE session_id=?',(session_id,)).fetchone()
+        params=[('model','nova-3'),('language','en-IN' if language=='en' else language),('smart_format','true'),('diarize_model','latest'),('mip_opt_out','true')]
+        params.extend(('keyterm',term) for term in keyterms(vocabulary[0] if vocabulary else ''))
+        channels=[r[0] for r in store.db.execute('SELECT DISTINCT channel FROM frames WHERE session_id=? ORDER BY channel',(session_id,))]
+        sizes=[audio_length(store.db,session_id,ch) for ch in channels]
+        if not channels or any(not n or n>32*1024*1024 for n in sizes): raise HTTPException(400,'Audio is unavailable or exceeds the 32 MiB per-channel cloud upload limit.')
+        lines=[]
+        async with httpx.AsyncClient(timeout=120,trust_env=False) as client:
+            for channel,size in zip(channels,sizes):
+                audio=await asyncio.to_thread(lambda: b''.join(wav_chunks(DATA/'receipts.db',session_id,channel,size)))
+                response=await client.post('https://api.deepgram.com/v1/listen',params=params,headers={'Authorization':'Token '+key,'Content-Type':'audio/wav'},content=audio)
+                if response.status_code!=200: raise HTTPException(502,f'Deepgram transcription failed (HTTP {response.status_code}); saved audio and transcript are unchanged.')
+                data=response.json(); alternatives=data.get('results',{}).get('channels',[{}])[0].get('alternatives',[])
+                if alternatives:
+                    events,_=translate({'type':'Results','channel':{'alternatives':alternatives},'is_final':True},channel,0,-1)
+                    lines.extend({'channel':channel,'start_ms':e['t_start_ms'],'end_ms':e['t_end_ms'],'text':e['text'],'speaker':e.get('speaker')} for e in events if e.get('text'))
+        if not lines: raise HTTPException(422,'Deepgram returned no speech; the existing transcript is unchanged.')
+        version=store.create_version(session_id,'deepgram-nova-3',sorted(lines,key=lambda x:(x['start_ms'],x['channel'])),expected_selection=body.version_id)
+        return {'version_id':version,'source':'deepgram-nova-3','message':'New transcript selected; anonymous speakers and recognition require review.'}
+    except httpx.HTTPError as exc:
+        raise HTTPException(502,'Deepgram network request failed; saved audio and transcript are unchanged.') from exc
+    except ValueError as exc:
+        raise HTTPException(409,'Unable to create cloud transcript; refresh and retry.') from exc
+    finally:
+        store.close(); scheduled_sessions.discard(session_id)
 
 
 @app.post('/api/sessions/{session_id}/summary')
@@ -923,6 +978,8 @@ async def process_after_stop(session_id: str, worker):
             frames=store.db.execute('SELECT COUNT(*) FROM frames WHERE session_id=?',(session_id,)).fetchone()[0]
             coverage=store.db.execute('SELECT state FROM transcript_coverage WHERE session_id=?',(session_id,)).fetchone()
             version=store.ensure_live_version(session_id)
+            speech=store.db.execute('SELECT actual_engine FROM speech_selection WHERE session_id=?',(session_id,)).fetchone()
+            cloud_complete=bool(speech and speech[0]=='deepgram-nova-3' and coverage and coverage[0]=='finished' and version)
             with store.db:
                 jobs.step(store.db,pipeline_id,'audio','completed' if frames else 'blocked',f'{frames} journaled frames available.' if frames else 'No recorded audio is available.',input_version=version)
                 if frames:
@@ -930,13 +987,18 @@ async def process_after_stop(session_id: str, worker):
                     jobs.step(store.db,pipeline_id,'refinement','running',input_version=version)
             if not frames: return
         finally: store.close()
-        await process_refinement(session_id, release_reservation=False)
+        if not cloud_complete:
+            await process_refinement(session_id, release_reservation=False)
         store = FrameStore(DATA / 'receipts.db')
         try:
             state = store.db.execute('SELECT state,error FROM refinement_jobs WHERE session_id=?', (session_id,)).fetchone()
             selected=store.db.execute('SELECT version_id FROM transcript_selection WHERE session_id=?',(session_id,)).fetchone()
             version=selected[0] if selected else None
-            if not state or state[0] != 'ready':
+            if cloud_complete:
+                with store.db:
+                    store.db.execute("UPDATE refinement_jobs SET state='skipped',error=NULL WHERE session_id=?",(session_id,))
+                    jobs.step(store.db,pipeline_id,'refinement','skipped','Complete Deepgram live transcript retained; no automatic retranscription.',input_version=version,output_version=version)
+            elif not state or state[0] != 'ready':
                 coverage=store.db.execute('SELECT state FROM transcript_coverage WHERE session_id=?',(session_id,)).fetchone()
                 has_lines=bool(version and store.db.execute('SELECT 1 FROM revision_lines WHERE version_id=? LIMIT 1',(version,)).fetchone())
                 reason=state[1] if state and state[1] else 'Refinement did not complete.'
@@ -1292,18 +1354,26 @@ async def record(ws: WebSocket):
             if not admitted or not notice or 'tab' not in start['channels']: raise ValueError('attended participation requires operator admission, notice and tab audio')
             parsed=urlsplit(target)
             external_ref=hmac.new(TOKEN.encode(),(parsed.hostname.lower()+parsed.path).encode(),hashlib.sha256).hexdigest()
-        if not isinstance(auto_diarize,bool) or not isinstance(fallback,bool) or engine_choice not in ('whisper','zipformer') or language not in ('auto','en','hi','es','fr','de','pt','it','ja','ko','zh') or (engine_choice=='zipformer' and language!='en') or (vocabulary is not None and (not isinstance(vocabulary, str) or len(vocabulary) > 1000)) or isinstance(interval,bool) or not isinstance(interval, (int, float)) or not 0.5 <= interval <= 8:
+        if not isinstance(auto_diarize,bool) or not isinstance(fallback,bool) or engine_choice not in ('whisper','zipformer','deepgram','audio-only') or language not in ('auto','en','en-IN','multi','hi','es','fr','de','pt','it','ja','ko','zh') or (engine_choice=='zipformer' and language!='en') or (engine_choice=='deepgram' and language not in ('en','en-IN','multi')) or (engine_choice=='whisper' and language in ('en-IN','multi')) or (vocabulary is not None and (not isinstance(vocabulary, str) or len(vocabulary) > 1000)) or isinstance(interval,bool) or not isinstance(interval, (int, float)) or not 0.5 <= interval <= 8:
             raise ValueError('invalid speech settings')
+        if engine_choice=='deepgram':
+            if start.get('cloud_consent') is not True: raise ValueError('cloud processing consent required')
+            keyterms(vocabulary)
         recording_active = True
         session = store.start(title, True)
         active_session = session
         with store.db:
-            store.db.execute('INSERT INTO speech_languages(session_id,selected) VALUES (?,?)',(session,language))
+            store.db.execute('INSERT INTO speech_languages(session_id,selected) VALUES (?,?)',(session,'en-IN' if engine_choice=='deepgram' and language=='en' else language))
+            store.db.execute('INSERT INTO speech_vocabulary(session_id,vocabulary) VALUES (?,?)',(session,vocabulary or ''))
             store.db.execute('INSERT INTO meeting_participation(session_id,provider,mode,admission_confirmed,notice_confirmed,external_ref) VALUES (?,?,?,?,?,?)',(session,provider,'attended' if target else 'manual',int(admitted),int(notice),external_ref))
-        worker,actual_engine,failures=await speech_selection.choose(
+        if engine_choice == 'audio-only':
+            worker,actual_engine,failures=None,None,[]
+        else:
+            worker,actual_engine,failures=await speech_selection.choose(
             engine_choice,fallback and language=='en',
             lambda: WhisperProcessWorker(ROOT / 'models' / 'faster-whisper-small', vocabulary, interval, language),
-            lambda: ASRWorker(ROOT / 'models' / 'sherpa-onnx-streaming-zipformer-en-2023-06-26'))
+            lambda: ASRWorker(ROOT / 'models' / 'sherpa-onnx-streaming-zipformer-en-2023-06-26'),
+            deepgram=lambda: DeepgramWorker(sorted(allowed),vocabulary,'en-IN' if language=='en' else language))
         if not actual_engine and engine_choice=='whisper' and fallback and language!='en':
             failures.append({'engine':'zipformer','reason':'English-only fallback was not used for this language selection.'})
         active_worker = worker

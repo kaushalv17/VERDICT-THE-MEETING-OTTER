@@ -16,4 +16,7 @@ foreach ($toolDir in $verdictToolDirs) {
     if (Test-Path -LiteralPath $toolDir) { $env:Path = "$toolDir;$env:Path" }
 }
 $env:PYTHONPATH = Join-Path (Get-Location) 'server'
+if ($env:VERDICT_MEMORY_PROFILE -eq 'low-memory') {
+    Write-Warning 'Low-memory Whisper profile: 1000 MiB available RAM required; memory pressure may cause slower processing or allocation failure. Audio remains saved. Commit and GPU safeguards still apply.'
+}
 & .\.venv311\Scripts\python.exe -m uvicorn receipts.app:app --host 127.0.0.1 --port 8000 --no-access-log

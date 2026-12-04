@@ -74,7 +74,13 @@ def render(version,claims):
 def generate(store,session,version,claims):
     text, ids = render(version,claims)
     if not ids:
-        return None
+        rows=store.db.execute('SELECT t_start_ms,text FROM revision_lines WHERE version_id=? ORDER BY t_start_ms,id LIMIT 12',(version,)).fetchall()
+        excerpts=[(start, value.strip()) for start,value in rows if value and value.strip()]
+        if not excerpts:
+            return None
+        text=('Provisional extractive draft. Transcription may be incomplete or inaccurate. '
+              'These excerpts are not verified interpretations; review the audio before approval.\n\nTranscript excerpts\n' +
+              '\n'.join('- [%02d:%02d] %s' % (start//60000, (start//1000)%60, value) for start,value in excerpts))
     row=store.db.execute('SELECT COALESCE(MAX(revision),0) FROM summary_revisions WHERE session_id=? AND version_id=?',(session,version)).fetchone()
     revision=row[0]+1
     store.db.execute("INSERT INTO summary_revisions(id,session_id,version_id,revision,text,source_events_json,review_state,source) VALUES (?,?,?,?,?,?,'unreviewed','generated')",(uuid.uuid4().hex,session,version,revision,text,json.dumps(ids)))

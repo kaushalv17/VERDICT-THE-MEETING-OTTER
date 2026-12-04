@@ -548,3 +548,45 @@ def test_attended_session_requires_notice_and_admission(gateway):
             ws.send_json({'type':'start','proto':1,'consent':True,'sample_rate':16000,'channels':['tab'],'speech_engine':'zipformer','meeting_url':'https://meet.google.com/abc-defg-hij','operator_admitted':admitted,'participant_notice':notice})
             assert ws.receive_json()['type']=='error'
     with sqlite3.connect(path/'receipts.db') as db: assert db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]==0
+
+
+def test_deepgram_requires_explicit_consent_and_never_exposes_key(gateway, monkeypatch):
+    client,_=gateway; token=client.get('/api/bootstrap').json()['token']
+    monkeypatch.setenv('DEEPGRAM_API_KEY','test-secret-should-not-appear')
+    headers={'origin':'http://localhost:8000','x-verdict-admin':token}
+    response=client.get('/api/speech-status',headers=headers)
+    assert response.json()['deepgram_configured'] and 'test-secret' not in response.text
+    response=client.post('/api/sessions/fixture/deepgram-refine',headers=headers,json={'version_id':'fixture','consent':False})
+    assert response.status_code==403 and 'test-secret' not in response.text
+    with client.websocket_connect('ws://localhost:8000/ws/record',headers={'origin':'http://localhost:8000'},subprotocols=['verdict.'+token]) as ws:
+        ws.send_json({'type':'start','proto':1,'consent':True,'sample_rate':16000,'channels':['mic'],'speech_engine':'deepgram'})
+        assert ws.receive_json()['type']=='error'
+
+
+def test_deepgram_batch_creates_immutable_revision(gateway,monkeypatch):
+    client,path=gateway
+    import receipts.app as module
+    from receipts.store import FrameStore
+    from receipts.audio import Frame
+    store=FrameStore(path/'receipts.db'); meeting=store.start('Fixture',True)
+    store.append(meeting,Frame.parse(struct.pack('<BII',0,0,0)+b'\0\0'*1600)); store.stop(meeting)
+    version=store.create_version(meeting,'manual',[{'channel':0,'start_ms':0,'end_ms':100,'text':'Old fixture'}]);store.close()
+    seen=[]
+    class Client:
+        def __init__(self,**kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        async def post(self,url,**kwargs):
+            seen.append(kwargs)
+            class Response:
+                status_code=200
+                def json(self): return {'results':{'channels':[{'alternatives':[{'transcript':'New fixture','words':[{'word':'New','start':0,'end':0.05,'speaker':0},{'word':'fixture','start':0.05,'end':0.1,'speaker':0}]}]}]}}
+            return Response()
+    monkeypatch.setenv('DEEPGRAM_API_KEY','secret-fixture');monkeypatch.setattr(module.httpx,'AsyncClient',Client)
+    token=client.get('/api/bootstrap').json()['token'];headers={'origin':'http://localhost:8000','x-verdict-admin':token}
+    result=client.post(f'/api/sessions/{meeting}/deepgram-refine',headers=headers,json={'version_id':version,'consent':True})
+    assert result.status_code==200 and result.json()['version_id']!=version
+    assert seen[0]['content'].startswith(b'RIFF') and ('mip_opt_out','true') in seen[0]['params']
+    with sqlite3.connect(path/'receipts.db') as db:
+        assert db.execute('select count(*) from transcript_versions where session_id=?',(meeting,)).fetchone()[0]==2
+        assert db.execute('select text from revision_lines where version_id=?',(version,)).fetchone()[0]=='Old fixture'

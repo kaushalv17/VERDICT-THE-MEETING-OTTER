@@ -243,3 +243,7 @@ The prior recorded Whisper measurements were median decode 343 ms, P95 decode 60
 
 Private transcript-derived fixtures remain in earlier Git history and as pending tracked deletions; local copies are ignored. A filename scan found no tracked audio, databases, key files or model binaries, but is not a complete secret or historical scan. The local Edge inspection profile is ignored. Review history and any remote copies before distribution; no commit, push or history rewrite was performed.
 
+
+## Cloud transcription acceptance status
+
+Nova-3 streaming and opt-in prerecorded revision creation are implemented with mocked tests; actual provider connectivity, real audio accuracy, speaker labels, billing and multi-device use are unverified. Explicit consent is required for live and historical uploads. The local journal remains authoritative. Live Q&A remains extractive. No automatic cloud retries or batch retranscription are performed.

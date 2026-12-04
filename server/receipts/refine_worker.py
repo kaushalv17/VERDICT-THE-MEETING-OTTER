@@ -35,9 +35,14 @@ def admit(backend: str):
     budget = int(os.environ.get('VERDICT_WHISPER_BUDGET_MIB', '1800' if backend == 'cpu' else '1024'))
     reserve = int(os.environ.get('VERDICT_OS_RESERVE_MIB', '512'))
     available, commit = psutil.virtual_memory().available, commit_headroom()
-    required = (budget + reserve) * 1048576
-    if available < required or commit < required:
-        raise RuntimeError(f'Refinement admission denied: {available // 1048576} MiB free RAM, {commit // 1048576} MiB commit headroom; need {budget + reserve} MiB. Audio remains saved; retry later.')
+    profile = os.environ.get('VERDICT_MEMORY_PROFILE', 'standard').strip().lower()
+    if profile not in ('standard', 'low-memory'):
+        raise RuntimeError('VERDICT_MEMORY_PROFILE must be standard or low-memory. Audio remains saved.')
+    commit_required = budget + reserve
+    # The opt-in profile changes only the default CUDA system-RAM admission.
+    ram_required = 1000 if profile == 'low-memory' and backend == 'cuda' and 'VERDICT_WHISPER_BUDGET_MIB' not in os.environ and 'VERDICT_OS_RESERVE_MIB' not in os.environ else commit_required
+    if available < ram_required * 1048576 or commit < commit_required * 1048576:
+        raise RuntimeError(f'Whisper admission denied ({profile}): {available // 1048576} MiB free RAM, {commit // 1048576} MiB commit headroom; need {ram_required} MiB RAM and {commit_required} MiB commit headroom. Audio remains saved; free memory and retry.')
     if backend == 'cuda':
         try:
             result = subprocess.run(['nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10, check=True)
@@ -75,7 +80,7 @@ def run(db_path: Path, session: str, model: Path):
                 with path.open('wb') as out:
                     for chunk in wav_chunks(db_path, session, channel, total):
                         out.write(chunk)
-                segments, info = engine.transcribe(str(path), language=None if selected=='auto' else selected, beam_size=3, vad_filter=False, condition_on_previous_text=True)
+                segments, info = engine.transcribe(str(path), language=None if selected=='auto' else selected, beam_size=3, vad_filter=False, condition_on_previous_text=True, initial_prompt=os.environ.get('VERDICT_ASR_VOCABULARY', '')[:1000] or None)
                 if selected=='auto' and getattr(info,'language',None):
                     detected[str(channel)]={'language':info.language,'probability':getattr(info,'language_probability',None),'source':'refinement'}
                 for segment in segments:

@@ -38,12 +38,20 @@ def test_summary_revision_and_share_scope(tmp_path):
     store.close()
 
 
-def test_empty_extraction_does_not_manufacture_summary(tmp_path):
+def test_empty_extraction_produces_reviewable_excerpts(tmp_path):
     store=FrameStore(tmp_path/'empty.db'); meeting=store.start('Empty',True); store.stop(meeting)
     version=store.create_version(meeting,'manual',[{'channel':0,'start_ms':0,'end_ms':100,'text':'Hello.'}])
     with store.db:
-        assert summaries.generate(store,meeting,version,[]) is None
-    assert summaries.current(store,meeting,version) is None
+        assert summaries.generate(store,meeting,version,[]) == 1
+    draft=summaries.current(store,meeting,version)
+    assert draft['review_state']=='unreviewed' and '[00:00] Hello.' in draft['text']
+    assert 'incomplete or inaccurate' in draft['text']
+    with pytest.raises(ValueError): sharing.create(store,meeting,version,24)
+    summaries.edit(store,meeting,version,1,draft['text'],True)
+    link=sharing.create(store,meeting,version,24)
+    assert sharing.read(store.db,link['token'])['summary']==draft['text']
+    with store.db: store.db.execute('UPDATE share_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE id=?',(link['id'],))
+    assert sharing.read(store.db,link['token']) is None
     store.close()
 
 

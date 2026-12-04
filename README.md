@@ -1,4 +1,4 @@
-﻿# VERDICT
+# VERDICT
 
 VERDICT is a local-first meeting intelligence prototype for recording a consenting conversation, inspecting its transcript, and reviewing evidence-backed decisions and commitments. Automated output is a suggestion until a person checks and approves it. It is not production-ready or a substitute for human verification.
 
@@ -75,3 +75,28 @@ The replay uses a retained genuine model response, not fresh inference. Automate
 The admin service is local, token-protected and separate from the scoped sharing listener. Shares contain immutable snapshots, use token-bearing links, and are read-only. Treat links and local databases as sensitive. Source citations establish provenance, not semantic truth or verified speaker identity. A manual operational correction is not participant acceptance. Processing recovery, fresh model generalization, measured latency, full browser/device acceptance and cross-device sharing remain incomplete. Consult [progress](docs/PROGRESS.md) before relying on a feature.
 
 The tracked Git history contains transcript-derived fixtures; review [repository privacy](docs/REPOSITORY_PRIVACY.md) before publishing further changes or distributing the repository. Do not assume `.gitignore` removes files already tracked or historical commits.
+
+### Low-memory Whisper profile
+
+From the repository directory in PowerShell, start the admin service with:
+
+```powershell
+$env:VERDICT_MEMORY_PROFILE = 'low-memory'; .\scripts\run.ps1
+```
+
+This opts CUDA Whisper into a 1000 MiB available system RAM admission threshold. The standard default is 1536 MiB. Commit headroom and GPU checks are unchanged. Explicit Whisper budget or OS reserve overrides take precedence. Lower admission can still lead to allocation failures or slower execution; saved audio remains available. Restart the service to apply a change. To restore the default, remove the environment variable with `Remove-Item Env:VERDICT_MEMORY_PROFILE` before starting the service. The environment vocabulary `VERDICT_ASR_VOCABULARY` is also passed to refinement; per-recording vocabulary is currently only sent to live recognition.
+
+## Optional Deepgram cloud transcription
+
+VERDICT is hybrid local-first: recording journals, transcript revisions and intelligence remain local; selecting Deepgram sends meeting audio and the entered vocabulary to Deepgram. Internet access, explicit cloud consent and a Deepgram API key are required. In a private PowerShell session, set the key without placing it in source files, then start VERDICT:
+
+```powershell
+$env:DEEPGRAM_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Deepgram API key' -AsSecureString)).Password
+.\scripts\run.ps1
+```
+
+Select Deepgram Nova-3 and approve cloud processing in the recording workspace. The key stays on the server. The provider receives one stream per enabled source, so microphone and tab streams can incur separate usage charges. `mip_opt_out=true` is sent; Deepgram states that opted-out speech data is retained only for processing and that request metadata and usage logs remain. See [Deepgram data policy](https://developers.deepgram.com/trust-security/your-data) and [pricing](https://deepgram.com/pricing). Charges and account balance are determined by Deepgram, not this app.
+
+English uses `en-IN`; multilingual uses `multi`. Cloud diarization labels are anonymous and scoped per channel. A disconnect or timestamp discontinuity stops cloud recognition and preserves the local journal; retry is not automatic. Local fallback to Zipformer is opt-in and English-only. Deepgram refinement of historical audio requires the separate Cloud refine confirmation, incurs a new paid request per channel, and selects a new immutable revision. Uploads are limited to 32 MiB per channel; absent stored vocabulary is sent as empty. A complete cloud live transcript is not automatically retranscribed.
+
+No real Deepgram inference has been verified in this workspace. Local Whisper, Zipformer and audio-only modes remain available. Private companion Q&A remains extractive; this change does not enable concurrent Qwen inference. Deepgram does not establish the correctness of downstream Qwen extraction.

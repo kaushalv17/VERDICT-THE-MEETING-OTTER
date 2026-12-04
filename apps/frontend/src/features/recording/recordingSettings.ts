@@ -7,7 +7,7 @@ export const validInterval = (value:number) => Number.isFinite(value) && value >
 export function loadRecognitionSettings():RecognitionSettings {
  try {
   const saved = JSON.parse(localStorage.getItem(key) || '{}');
-  return {engine: saved.engine === 'zipformer' || saved.engine === 'whisper' ? saved.engine as Engine : defaults.engine,
+  return {engine: ['zipformer','whisper','deepgram','audio-only'].includes(saved.engine) ? saved.engine as Engine : defaults.engine,
    vocabulary: typeof saved.vocabulary === 'string' ? saved.vocabulary.slice(0, 1000) : '',
    interval: typeof saved.interval === 'number' && validInterval(saved.interval) ? saved.interval : defaults.interval};
  } catch { return {...defaults}; }

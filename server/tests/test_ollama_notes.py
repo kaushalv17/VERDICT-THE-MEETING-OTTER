@@ -337,3 +337,20 @@ def test_compound_decision_does_not_reclassify_assignment():
     claim,reason=ollama_notes.routed_candidate(event,source)
     assert reason is None and claim['event_type']=='assignment'
     assert ollama_notes.verify_candidate(claim)[0]!='unsupported'
+
+
+def test_named_deadline_revision_repairs_misclassified_candidate():
+    text='We have agreed to move the authentication API deadline from Friday to Monday.'
+    sentences=ollama_notes.sentence_context([LineRevision('L',1,text,0,100)])
+    event=ollama_notes.RoutedEvent(kind='unresolved',text='Deadline change',source_ids=['S1'])
+    claim,reason=ollama_notes.routed_candidate(event,sentences)
+    assert reason is None and claim['event_type']=='deadline_revision'
+    assert claim['task_reference'].lower()=='authentication api' and claim['deadline']=='Monday'
+
+
+def test_rejected_deadline_move_is_not_reclassified():
+    text='We rejected the proposal to move the authentication API deadline from Friday to Monday.'
+    sentences=ollama_notes.sentence_context([LineRevision('L',1,text,0,100)])
+    event=ollama_notes.RoutedEvent(kind='unresolved',text='Deadline change',source_ids=['S1'])
+    claim,reason=ollama_notes.routed_candidate(event,sentences)
+    assert reason is None and claim['event_type']=='unresolved'

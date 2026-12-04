@@ -51,13 +51,13 @@ async def _start(factory, timeout):
         raise
 
 
-async def choose(requested, allow_cpu_fallback, whisper, zipformer, timeout=60):
+async def choose(requested, allow_cpu_fallback, whisper, zipformer, timeout=60, deepgram=None):
     """Return worker, actual engine and explicit failures. Never overlap workers."""
     failures=[]
-    candidates=[requested] + (['zipformer'] if requested == 'whisper' and allow_cpu_fallback else [])
+    candidates=[requested] + (['zipformer'] if requested in ('whisper','deepgram') and allow_cpu_fallback else [])
     last_worker=None
     for name in candidates:
-        worker, engine, error, stopped = await _start(whisper if name == 'whisper' else zipformer, timeout)
+        worker, engine, error, stopped = await _start({'whisper':whisper,'zipformer':zipformer,'deepgram':deepgram}[name], timeout)
         last_worker=worker
         if error is None:
             return worker, engine, failures
